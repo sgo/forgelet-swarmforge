@@ -54,8 +54,6 @@ arguments. No optional map may become a command-line token.
 - Core deploy reaches Maven using the Family snapshot service and does not use
   `project-runtime.env`.
 
-## Verification
-
 The shared checker now supplies `process/sh` with a single argument sequence
 whose first element is the process-options map. Commands, options and quoted
 arguments therefore reach the executable unchanged.
