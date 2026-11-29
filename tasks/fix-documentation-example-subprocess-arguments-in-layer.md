@@ -54,6 +54,49 @@ arguments. No optional map may become a command-line token.
 - Core deploy reaches Maven using the Family snapshot service and does not use
   `project-runtime.env`.
 
+## Verification
+
+The shared checker now supplies `process/sh` with a single argument sequence
+whose first element is the process-options map. Commands, options and quoted
+arguments therefore reach the executable unchanged.
+
+The generated-project regression composes a project from the shared layer and
+runs five documentation examples, including plain arguments, command options
+and an argument containing spaces. The same contract passes after the project
+directory is moved to a path containing spaces. The composed copy is
+byte-identical to the shared checker.
+
+The generated-project suite passed 41 tests with 790 assertions. The full
+`bb test` gate passed 555 tests with 4,654 assertions, all 20 dashboard browser
+tests, and the detached lifecycle E2E in 1,502 ms. The `bb crap` clean gate
+passed 24 tests with 132 assertions and wrote `target/coverage/lcov.info`. The
+layer documentation contract passed 3 documents and 5 sections.
+
+Shared source commit `e6eb328e9ea93f51bd73d304cb9f5b0b32add33f` was pushed to
+`forgelet` and composed into the active forge without stopping or restarting
+it. The runtime manifest records that source commit, and the forge-owned and
+shared `check-documentation.bb` files have the same SHA-256 digest,
+`5647bd9b5daae5c2ccb7afff0e54d359a8a804e6ca304868ca772ab3b6c6e7ec`.
+
+Core was reopened through the supported project lifecycle. MCP `docs` job
+`stage-job-docs-1795982586965-08f1f35a` completed successfully and recorded
+current evidence hash
+`7eed71d77d622d1ec4a04cf5d1441500347cbead7bacffb03038b8d14cc3da01`;
+the Core state records that job id for the current docs stage.
+
+After docs became current, MCP `deploy` job
+`stage-job-deploy-1795982699011-3a08d92b` passed with 61 tests, zero failures
+and zero errors. It selected
+`devbox-snapshots::default::file:///Users/sgo/.m2/forgelet-snapshots/` and
+uploaded `forgelet-core-0.1.0-20261129.200500-1.jar`; the local and uploaded
+JAR SHA-256 is
+`c53d9fec8167e8c7de32e705c0d9556a62d8c3ce96481641d08d45dea63add63`.
+The deploy path used the Family snapshot-service coordinate rather than
+`project-runtime.env`.
+
+No active-forge stop, restart or teardown was performed. The Core close/open
+cycle was limited to the requested project lifecycle.
+
 ## Operator acceptance
 
 None.
