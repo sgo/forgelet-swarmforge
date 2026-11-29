@@ -61,3 +61,34 @@ No event can gain or suppress those powers merely through chat text.
 - An open clarification still suppresses unrelated continuation nudges.
 - Operator-visible reporting, if any, remains bounded; evidence and job state
   remain the completion authority.
+
+## Verification
+
+Request records now carry an allow-listed `event_source`, `event_kind` and
+`reply_policy`. Legacy records without those fields remain ordinary operator
+requests. App chat, phone promotion and role-health requests write the explicit
+operator triple, while the shared stage producer has a dedicated
+`create-stage-event` path that can write only the fixed stage-completion event.
+
+The runner validates the stage event against its job record and wake id before
+choosing the no-reply reconciliation instruction. Confirmed submission consumes
+the event once; interrupted intent can be confirmed from the transcript,
+submitted state resumes without repasting, and unconfirmed delivery is retried.
+Malformed, mixed, forged and non-canonical typed events are retained but
+refused. Ordinary operator requests retain FIFO order and their answer/action
+requirements, and open clarifications still suppress continuation nudges.
+
+The focused agent-runner suite passed 13 tests with 134 assertions. The complete
+stage lifecycle suite passed 40 tests with 463 assertions, including the
+detached lifecycle E2E at 1,494 ms before the full run. The full `bb test` gate
+passed 555 tests with 4,651 assertions, all 20 dashboard browser tests, and the
+detached lifecycle E2E at 1,515 ms. The `bb crap` clean gate passed 24 tests
+with 132 assertions and wrote `target/coverage/lcov.info`. The documentation
+contract passed 3 documents, 5 sections and 0 executable examples.
+
+No active forge restart, teardown, composition or unrelated runtime operation
+was performed.
+
+## Operator acceptance
+
+None.
