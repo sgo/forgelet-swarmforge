@@ -1519,12 +1519,16 @@
 
 (defn render-chat-request
   [{:keys [id status body response created_at updated_at thread_id source
+           event_source event_kind reply_policy
            proposal_id author direction kind clarification_id reference_id
            attention_state attention answered_at answered_by withdrawn_at seen_at]}]
   (str "id: " id "\n"
        "status: " status "\n"
        (when thread_id (str "thread_id: " thread_id "\n"))
        (when source (str "source: " source "\n"))
+       (when event_source (str "event_source: " event_source "\n"))
+       (when event_kind (str "event_kind: " event_kind "\n"))
+       (when reply_policy (str "reply_policy: " reply_policy "\n"))
        (when proposal_id (str "proposal_id: " proposal_id "\n"))
        (when author (str "author: " author "\n"))
        (when direction (str "direction: " direction "\n"))
@@ -1724,6 +1728,9 @@
       file
       {:id id
        :status "pending"
+       :event_source "operator"
+       :event_kind "operator-request"
+       :reply_policy "required"
        :created_at (iso-now)
        :thread_id thread_id
        :source source

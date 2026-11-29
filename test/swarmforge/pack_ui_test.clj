@@ -2864,15 +2864,37 @@
                    "req-unsafe-metadata")]
       (is (zero? (:exit answered)))
       (is (not (str/includes? stored "thread_id:")))
-      (is (not (str/includes? stored "source:")))
+      (is (not (str/includes? stored "\nsource:")))
       (is (not (str/includes? stored "proposal_id:")))
       (is (not (str/includes? stored unsafe-source)))
       (is (not (str/includes? stored token)))
+      (is (str/includes? stored "event_source: operator\n"))
+      (is (str/includes? stored "event_kind: operator-request\n"))
+      (is (str/includes? stored "reply_policy: required\n"))
       (is (not (contains? row :thread_id)))
       (is (not (contains? row :source)))
       (is (not (contains? row :proposal_id)))
       (is (= "Unsafe metadata body" (str/trim (:body row))))
       (is (= "Safe answer" (:response row))))))
+
+(deftest operator-chat-producers-write-fixed-request-event-metadata
+  (let [root (tmp-dir)
+        app-id "req-app-typed"
+        promoted-id "req-promote-typed"]
+    (setup-pack! root)
+    (web/write-chat-request!
+     root "Operator message from the app"
+     {:request_id app-id
+      :source "app.lieutenant-chat"})
+    ((requiring-resolve 'pack-board/ensure-promotion-request!)
+     root promoted-id "promoted-card" "task-promoted" "Promoted card body")
+    (doseq [id [app-id promoted-id]]
+      (let [file (fs/path root ".swarmforge" "dashboard" "requests"
+                          "pending" (str id ".request"))
+            stored (slurp (str file))]
+        (is (str/includes? stored "event_source: operator\n"))
+        (is (str/includes? stored "event_kind: operator-request\n"))
+        (is (str/includes? stored "reply_policy: required\n"))))))
 
 (deftest project-chat-clarification-creates-a-typed-idempotent-turn
   ;; Given a project-agent question in Markdown

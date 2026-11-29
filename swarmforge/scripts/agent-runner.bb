@@ -196,6 +196,7 @@
                             :when (and key value)]
                         [key value]))
         file-id (str/replace (fs/file-name file) #"\.request$" "")
+        event (pack-dashboard-request/request-event-classification entries)
         task-id (or (not-empty (get entries "task_id"))
                     (some-> (re-find #"(?m)^Task ID:\s*(\S+)\s*$"
                                      (or body ""))
@@ -205,7 +206,17 @@
              :request-file-id file-id
              :status (get entries "status")
              :body (or body "")
-             :task_id task-id}
+             :task_id task-id
+             :event-type (:type event)
+             :event-source (:event-source event)
+             :event-kind (:event-kind event)
+             :reply-policy (:reply-policy event)}
+      (:error event)
+      (assoc :event-error (:error event))
+
+      (contains? entries "source")
+      (assoc :source (get entries "source"))
+
       (contains? entries "author")
       (assoc :author (get entries "author"))
 
@@ -545,8 +556,30 @@
 (defn pending-requests [root]
   (vec (remove #(parked-request? root %) (all-pending-requests root))))
 
+(defn valid-stage-completion-request? [root request]
+  (and (pack-dashboard-request/stage-completion-record? request)
+       (let [job-id (pack-dashboard-request/stage-wake-job-id request)
+             job (when job-id (stage-jobs/load-job root job-id))]
+         (and job
+              (= job-id (:id job))
+              (= (:id request) (:wake_request_id job))))))
+
+(defn request-delivery-kind [root request]
+  (case (:event-type request)
+    :operator-request :operator-request
+    :stage-completion
+    (if (valid-stage-completion-request? root request)
+      :stage-completion
+      :invalid-event)
+    :invalid-event))
+
 (defn pending-request [root]
-  (first (pending-requests root)))
+  (let [requests (pending-requests root)
+        by-kind (group-by #(request-delivery-kind root %) requests)]
+    (or (first (:invalid-event by-kind))
+        (first (:stage-completion by-kind))
+        (first (:operator-request by-kind))
+        (first requests))))
 
 (def session-name "swarmforge-agent")
 (def ready-marker "<<AGENT READY>>")
@@ -816,18 +849,12 @@
         (> (System/currentTimeMillis) deadline) false
         :else (do (Thread/sleep 250) (recur))))))
 
-(def stage-wake-body-re
-  #"^Work complete for stage job (stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139})\s*$")
-
 (defn stage-wake-job-id [request]
-  (some-> (:body request)
-          str/trim
-          (as-> body
-                (when-let [[_ job-id] (re-matches stage-wake-body-re body)]
-                  job-id))))
+  (pack-dashboard-request/stage-wake-job-id request))
 
 (defn stage-wake-origin [root request]
-  (when-let [job-id (stage-wake-job-id request)]
+  (when-let [job-id (and (valid-stage-completion-request? root request)
+                         (stage-wake-job-id request))]
     (when-let [association (stage-request-association root job-id)]
       (let [origin-id (:request-id association)
             origin-state (delivery-state root origin-id)]
@@ -839,50 +866,55 @@
            :origin-state origin-state})))))
 
 (defn complete-stage-wake-delivery! [root request]
-  (when-let [{:keys [job-id origin-id origin-state]}
-             (stage-wake-origin root request)]
-    (if (pack-dashboard-request/complete-stage-wake!
-         root (:id request) origin-id)
-      (let [now (System/currentTimeMillis)
-            updated (assoc origin-state
-                           :request-lifecycle "active-work"
-                           :stage-job-id job-id
-                           :stage-wake-request-id (:id request)
-                           :stage-wake-delivered-at now
-                           :last-activity-at now)]
-        (write-delivery-state! root origin-id updated)
-        (write-delivery-state!
-         root (:id request)
-         (assoc (or (delivery-state root (:id request)) {})
-                :request-id (:id request)
-                :request-lifecycle "delivered"
-                :stage-wake-job-id job-id
-                :stage-wake-origin-id origin-id
-                :stage-wake-completed-at now))
-        (delete-stage-request-association! root job-id)
-        (println "stage completion wake" (:id request)
-                 "delivered for original request" origin-id)
-        true)
-      false)))
+  (when (valid-stage-completion-request? root request)
+    (let [job-id (stage-wake-job-id request)
+          origin (stage-wake-origin root request)
+          origin-id (:origin-id origin)
+          origin-state (:origin-state origin)]
+      (when (pack-dashboard-request/complete-stage-wake!
+             root (:id request) origin-id)
+        (let [now (System/currentTimeMillis)]
+          (when (and origin-id origin-state)
+            (write-delivery-state!
+             root origin-id
+             (assoc origin-state
+                    :request-lifecycle "active-work"
+                    :stage-job-id job-id
+                    :stage-wake-request-id (:id request)
+                    :stage-wake-delivered-at now
+                    :last-activity-at now)))
+          (write-delivery-state!
+           root (:id request)
+           (cond-> (assoc (or (delivery-state root (:id request)) {})
+                          :request-id (:id request)
+                          :request-lifecycle "delivered"
+                          :stage-wake-job-id job-id
+                          :stage-wake-completed-at now)
+             origin-id
+             (assoc :stage-wake-origin-id origin-id)))
+          (delete-stage-request-association! root job-id)
+          (println "stage completion event" (:id request) "consumed"
+                   (if origin-id
+                     (str "for original request " origin-id)
+                     "without an operator reply"))
+          true)))))
 
-(defn stage-completion-message [root request origin]
-  (str "[phone " (:id request) "] Work complete for stage job "
-       (:job-id origin) ".\n\n"
-       "Reconcile the stage result, finish the remaining work, and answer "
-       "the original operator request " (:origin-id origin)
-       " with the final result. Do not answer this administrative completion "
-       "wake.\n\n"
-       "Answer the original request with: "
-       (fs/path root "swarmforge" "scripts" "pack_dashboard_request.sh")
-       " answer " (:origin-id origin) " ./tmp/answer.txt\n"
-       "Write only the operator-facing answer to ./tmp/answer.txt. Your "
-       "terminal output is not sent to the phone."))
+(defn stage-completion-message [request]
+  (str "[system " (:id request) "] Work complete for stage job "
+       (stage-wake-job-id request) ".\n\n"
+       "Reconcile the stage evidence and job state, then continue the "
+       "remaining work. This is a no-reply system event; no operator response "
+       "or answer-file is expected."))
 
 (defn send-request! [root request]
   (let [id (:id request)
-        origin (stage-wake-origin root request)
-        text (if origin
-               (stage-completion-message root request origin)
+        kind (request-delivery-kind root request)
+        _ (when (= :invalid-event kind)
+            (throw (ex-info "Invalid typed request event"
+                            {:request-id id
+                             :event-error (:event-error request)})))
+        text (if (= :stage-completion kind)
+               (stage-completion-message request)
                (str "[phone " id "] " (:body request) "\n\n"
                     "Answer with: "
                     (fs/path root "swarmforge" "scripts" "pack_dashboard_request.sh")
@@ -922,6 +954,7 @@
 (defn request-in-composer? [root id]
   (let [tail (composer-tail root)]
     (or (str/includes? tail (str "[phone " id "]"))
+        (str/includes? tail (str "[system " id "]"))
         (and (collapsed-paste? tail)
              (sole-pending-request? root id)))))
 
@@ -999,8 +1032,9 @@
     state))
 
 (defn request-visible? [root id]
-  (str/includes? (or (visible-pane root) "")
-                 (str "[phone " id "]")))
+  (let [text (or (visible-pane root) "")]
+    (or (str/includes? text (str "[phone " id "]"))
+        (str/includes? text (str "[system " id "]")))))
 
 (defn wait-until-submitted! [root id timeout-ms]
   (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
@@ -1083,17 +1117,18 @@
       (println "request" id "already delivered; monitoring the agent"))))
 
 (defn finish-stage-wake-delivery! [root request]
-  (when (stage-wake-job-id request)
+  (when (= :stage-completion (request-delivery-kind root request))
     (complete-stage-wake-delivery! root request)))
 
 (defn resume-stage-wake-deliveries! [root]
   (doseq [request (all-pending-requests root)
           :let [state (delivery-state root (:id request))]
-          :when (and (:stage-wake-origin-id state)
+          :when (and (= :stage-completion
+                        (request-delivery-kind root request))
                      (:delivery-submitted-at state))]
     (when (complete-stage-wake-delivery! root request)
-      (println "resumed stage completion wake delivery for"
-               (:stage-wake-origin-id state)))))
+      (println "resumed stage completion event delivery for"
+               (or (:stage-wake-origin-id state) (:id request))))))
 
 (defn run-once! [root agent-command options]
   (resume-stage-wake-deliveries! root)
@@ -1103,41 +1138,72 @@
       (println "work requests are held until Claude login completes")
       (if-let [request (pending-request root)]
         (let [id (:id request)
-              state (delivery-state root id)]
-          (if-not (ready? root id)
+              state (delivery-state root id)
+              kind (request-delivery-kind root request)]
+          (cond
+            (= :invalid-event kind)
+            (println "refusing invalid typed request event" id
+                     (or (:event-error request)
+                         "metadata does not match its trusted producer"))
+
+            (and (= :stage-completion kind)
+                 state
+                 (:delivery-submit-intent-at state)
+                 (not (:delivery-submitted-at state))
+                 (request-visible? root id))
+            (do
+              (mark-delivered! root request (or (visible-pane root) ""))
+              (finish-stage-wake-delivery! root request)
+              (println "confirmed interrupted stage event delivery:" id))
+
+            (not (ready? root id))
             (do
               (when state
                 (note-activity! root id state (or (visible-pane root) "")))
               (println "request" id "waits: the agent is still in a turn"))
+
+            (and (= :stage-completion kind)
+                 state
+                 (:delivery-submit-intent-at state)
+                 (not (:delivery-submitted-at state)))
             (do
-              (cond
-                (request-in-composer? root id)
+              (println "retrying unconfirmed stage event delivery:" id)
+              (if (deliver-request! root request)
                 (do
-                  (println "submitting request already in the composer:" id)
-                  (record-submission-intent! root request)
-                  (when (deliver-request! root request)
-                    (mark-delivered! root request (or (visible-pane root) ""))
-                    (finish-stage-wake-delivery! root request)))
+                  (mark-delivered! root request (or (visible-pane root) ""))
+                  (finish-stage-wake-delivery! root request)
+                  (println "delivered" id))
+                (println "paste did not submit; the next pass will submit it:"
+                         id)))
 
-                state
-                (handle-delivered-request! root request options)
+            (request-in-composer? root id)
+            (do
+              (println "submitting request already in the composer:" id)
+              (record-submission-intent! root request)
+              (when (deliver-request! root request)
+                (mark-delivered! root request (or (visible-pane root) ""))
+                (finish-stage-wake-delivery! root request)))
 
-                (request-visible? root id)
+            state
+            (handle-delivered-request! root request options)
+
+            (request-visible? root id)
+            (do
+              (println "request already visible in the transcript:" id)
+              (mark-delivered! root request (or (visible-pane root) ""))
+              (finish-stage-wake-delivery! root request))
+
+            :else
+            (do
+              (println "request" id)
+              (record-submission-intent! root request)
+              (if (deliver-request! root request)
                 (do
-                  (println "request already visible in the transcript:" id)
-                  (mark-delivered! root request (or (visible-pane root) "")))
-
-                :else
-                (do
-                  (println "request" id)
-                  (record-submission-intent! root request)
-                  (if (deliver-request! root request)
-                    (do
-                      (mark-delivered! root request (or (visible-pane root) ""))
-                      (finish-stage-wake-delivery! root request)
-                      (println "delivered" id))
-                    (println "paste did not submit; the next pass will submit it:"
-                             id)))))))
+                  (mark-delivered! root request (or (visible-pane root) ""))
+                  (finish-stage-wake-delivery! root request)
+                  (println "delivered" id))
+                (println "paste did not submit; the next pass will submit it:"
+                         id)))))
         (println "no pending requests")))))
 
 (defn -main [& args]

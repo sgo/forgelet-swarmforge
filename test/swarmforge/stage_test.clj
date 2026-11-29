@@ -729,8 +729,12 @@
           (is (= before-count after-count))
           (is (= "run\n" after-count))
           (is (fs/regular-file? request-file))
-          (is (str/includes? (slurp (str request-file))
-                             (str "Work complete for stage job " id)))
+          (let [request (slurp (str request-file))]
+            (is (str/includes? request
+                               (str "Work complete for stage job " id)))
+            (is (str/includes? request "event_source: stage-job\n"))
+            (is (str/includes? request "event_kind: stage-completion\n"))
+            (is (str/includes? request "reply_policy: none\n")))
           (is (= 1
                  (count
                   (filter #(str/includes?

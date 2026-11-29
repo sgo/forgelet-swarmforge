@@ -390,6 +390,9 @@
     (spit (str file)
           (str "id: " id "\n"
                "status: pending\n"
+               "event_source: operator\n"
+               "event_kind: operator-request\n"
+               "reply_policy: required\n"
                "created_at: " (java.time.Instant/now) "\n"
                "\n"
                text "\n"))

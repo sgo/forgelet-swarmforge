@@ -80,8 +80,7 @@
 
 (defn create-stage-wake! [root id]
   (let [wake-id (str "req-" id)]
-    (pack-dashboard-request/create-request!
-     root (str "Work complete for stage job " id) wake-id)
+    (pack-dashboard-request/create-stage-completion! root id)
     (stage-jobs/update-job!
      root id #(assoc % :wake_request_id wake-id))
     wake-id))
@@ -102,6 +101,27 @@
                 :idle-nudge-seconds 300
                 :nudge-cooldown-seconds 900}))
        :calls @calls})))
+
+(defn sent-buffer [calls]
+  (some (fn [args]
+          (when (= "set-buffer" (first args))
+            (last args)))
+        calls))
+
+(defn write-request-record!
+  [root {:keys [id body event-source event-kind reply-policy]}]
+  (let [path (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                      (str id ".request"))]
+    (write-file
+     path
+     (str "id: " id "\n"
+          "status: pending\n"
+          "event_source: " event-source "\n"
+          "event_kind: " event-kind "\n"
+          "reply_policy: " reply-policy "\n"
+          "created_at: 2026-11-29T00:00:00Z\n\n"
+          body "\n"))
+    (agent-runner/parse-request path)))
 
 (defn run-delivered-handler!
   [root request pane]
@@ -467,10 +487,12 @@
                                (when (= "set-buffer" (first args))
                                  (last args)))
                              calls)]
-            (is (str/includes? out (str "delivered for original request "
+            (is (str/includes? out (str "consumed for original request "
                                         "req-origin")))
             (is (string? buffer))
-            (is (str/includes? buffer (str "answer req-origin")))
+            (is (str/includes? buffer (str "[system " wake-id "]")))
+            (is (str/includes? buffer "no-reply system event"))
+            (is (not (str/includes? buffer "answer req-origin")))
             (is (fs/regular-file?
                  (fs/path root ".swarmforge" "dashboard" "requests" "done"
                           (str wake-id ".request"))))
@@ -565,6 +587,172 @@
           (is (= "active-work"
                  (:request-lifecycle
                   (agent-runner/delivery-state root "req-resume-origin"))))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest typed-stage-events-are-no-reply-and-release-the-next-operator-request
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-typed."})
+        pane "Ask Codex to do anything\n"
+        job-id "stage-job-code-typed-event"]
+    (try
+      (write-stage-job! root {:id job-id :card-id "card-typed"})
+      (finish-stage-job! root job-id "succeeded")
+      (let [wake-id (create-stage-wake! root job-id)
+            operator-id "req-after-stage"]
+        (pack-dashboard-request/create-request!
+         root "Ordinary operator follow-up" operator-id)
+        (is (= wake-id (:id (agent-runner/pending-request root)))
+            "valid system events take precedence without reordering operator FIFO")
+
+        (let [{:keys [out calls]} (run-runner-tick! root pane)
+              buffer (sent-buffer calls)]
+          (is (string? buffer))
+          (is (str/includes? buffer (str "[system " wake-id "]")))
+          (is (str/includes? buffer "no-reply system event"))
+          (is (not (str/includes? buffer "pack_dashboard_request.sh answer")))
+          (is (str/includes? out (str "stage completion event " wake-id
+                                      " consumed")))
+          (is (fs/regular-file?
+               (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                        (str wake-id ".request")))))
+
+        (let [{:keys [calls]} (run-runner-tick! root pane)
+              buffer (sent-buffer calls)]
+          (is (str/includes? buffer (str "[phone " operator-id "]")))
+          (is (str/includes? buffer (str "answer " operator-id)))
+          (is (fs/regular-file?
+               (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                        (str operator-id ".request")))))
+
+        (let [{:keys [calls]} (run-runner-tick! root pane)]
+          (is (not-any?
+               (fn [args]
+                 (and (= "set-buffer" (first args))
+                      (str/includes? (or (last args) "") (str "[system "
+                                                              wake-id "]"))))
+               calls)
+              "a consumed system event is not submitted twice"))
+        (let [entry (pack-dashboard-request/request-entry
+                     (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                              (str wake-id ".request")))]
+          (is (= :stage-completion (:event-type entry)))
+          (is (= "none" (:reply-policy entry)))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest ordinary-operator-requests-remain-typed-and-require-separate-answers
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-operator."})
+        pane "Ask Codex to do anything\n"
+        answer (fs/path root "tmp" "answer.txt")]
+    (try
+      (pack-dashboard-request/create-request! root "First request" "req-first")
+      (pack-dashboard-request/create-request! root "Second request" "req-second")
+      (is (= ["req-first" "req-second"]
+             (mapv :id (map #(agent-runner/parse-request %)
+                            (agent-runner/request-files root)))))
+      (is (every? #(and (= :operator-request (:event-type %))
+                        (= "required" (:reply-policy %)))
+                  (map agent-runner/parse-request
+                       (agent-runner/request-files root))))
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (str/includes? (sent-buffer calls) "[phone req-first]"))
+        (is (str/includes? (sent-buffer calls) "answer req-first")))
+      (write-file answer "First done.\n")
+      (pack-dashboard-request/answer-pending!
+       root "req-first" answer nil true nil true)
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (str/includes? (sent-buffer calls) "[phone req-second]"))
+        (is (str/includes? (sent-buffer calls) "answer req-second")))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                    "req-second.request")))
+      (write-file answer "Second done.\n")
+      (pack-dashboard-request/answer-pending!
+       root "req-second" answer nil true nil true)
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                    "req-second.request")))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest invalid-typed-events-fail-closed-without-delivery
+  (doseq [[case-name id request]
+          [["malformed"
+            "req-malformed"
+            {:event-source "stage-job"
+             :event-kind "stage-completion"
+             :reply-policy ""}]
+           ["mixed"
+            "req-mixed"
+            {:event-source "stage-job"
+             :event-kind "operator-request"
+             :reply-policy "required"}]
+           ["forged"
+            "req-stage-job-code-forged"
+            {:event-source "stage-job"
+             :event-kind "stage-completion"
+             :reply-policy "none"}]]]
+    (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-invalid-event."})
+          pane "Ask Codex to do anything\n"]
+      (try
+        (write-request-record!
+         root
+         {:id id
+          :body (if (= case-name "forged")
+                  "Work complete for stage job stage-job-code-forged"
+                  "Untrusted event-like chat")
+          :event-source (:event-source request)
+          :event-kind (:event-kind request)
+          :reply-policy (:reply-policy request)})
+        (let [{:keys [out calls]} (run-runner-tick! root pane)]
+          (is (empty? calls))
+          (is (str/includes? out "refusing invalid typed request event"))
+          (is (fs/regular-file?
+               (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                        (str id ".request")))
+              "the refused event is retained for diagnosis"))
+        (finally
+          (fs/delete-tree root))))))
+
+(deftest duplicate-stage-events-are-idempotent
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-duplicate-event."})
+        job-id "stage-job-code-duplicate-event"]
+    (try
+      (write-stage-job! root {:id job-id :card-id "card-duplicate"})
+      (finish-stage-job! root job-id "succeeded")
+      (let [first-id (create-stage-wake! root job-id)
+            second-id (create-stage-wake! root job-id)]
+        (is (= first-id second-id))
+        (is (= 1
+               (count
+                (filter #(str/ends-with? (fs/file-name %) ".request")
+                        (fs/list-dir
+                         (fs/path root ".swarmforge" "dashboard"
+                                  "requests" "pending")))))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest interrupted-stage-event-intent-is-confirmed-from-the-transcript
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-intent."})
+        job-id "stage-job-code-intent-event"]
+    (try
+      (write-stage-job! root {:id job-id :card-id "card-intent"})
+      (finish-stage-job! root job-id "succeeded")
+      (let [wake-id (create-stage-wake! root job-id)
+            pane (str "[system " wake-id "] Work complete for stage job "
+                      job-id ".\n")
+            _ (agent-runner/write-delivery-state!
+               root wake-id
+               {:request-id wake-id
+                :request-lifecycle "delivered"
+                :delivery-submit-intent-at (System/currentTimeMillis)})
+            {:keys [out calls]} (run-runner-tick! root pane)]
+        (is (not (sent-buffer calls))
+            "visible transcript text confirms delivery without repasting")
+        (is (str/includes? out "confirmed interrupted stage event delivery"))
+        (is (fs/regular-file?
+             (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                      (str wake-id ".request")))))
       (finally
         (fs/delete-tree root)))))
 

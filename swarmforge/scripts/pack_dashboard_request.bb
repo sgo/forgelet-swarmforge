@@ -19,6 +19,7 @@
        "                                           [--reference <clarification-id>]\n"
        "  pack_dashboard_request.sh withdraw-clarification <clarification-id>\n"
        "  pack_dashboard_request.sh create --root <dir> --body <text> [--id <id>]\n"
+       "  pack_dashboard_request.sh create-stage-event --root <dir> --job-id <id>\n"
        "  pack_dashboard_request.sh list --root <dir>\n"
        "\n"
        "An answer that names a pending local route-card proposal must choose\n"
@@ -129,6 +130,12 @@
 (def chat-thread-id-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
 (def chat-proposal-id-re #"proposal-[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
 (def chat-source-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,127}")
+(def operator-event-source "operator")
+(def operator-event-kind "operator-request")
+(def required-reply-policy "required")
+(def stage-event-source "stage-job")
+(def stage-completion-event-kind "stage-completion")
+(def no-reply-policy "none")
 (def clarification-id-re #"clar-[A-Za-z0-9][A-Za-z0-9._~:-]{0,139}")
 (def clarification-max-chars 16384)
 (def chat-token-re
@@ -182,6 +189,63 @@
                (re-matches chat-source-re value)
                (not (re-find chat-token-re value)))
       value)))
+
+(defn request-event-classification [headers]
+  (let [event-source (some-> (get headers "event_source") str/trim not-empty)
+        event-kind (some-> (get headers "event_kind") str/trim not-empty)
+        reply-policy (some-> (get headers "reply_policy") str/trim not-empty)]
+    (cond
+      (and (nil? event-source) (nil? event-kind) (nil? reply-policy))
+      {:type :operator-request
+       :event-source operator-event-source
+       :event-kind operator-event-kind
+       :reply-policy required-reply-policy
+       :legacy? true}
+
+      (and (= operator-event-source event-source)
+           (= operator-event-kind event-kind)
+           (= required-reply-policy reply-policy))
+      {:type :operator-request
+       :event-source event-source
+       :event-kind event-kind
+       :reply-policy reply-policy}
+
+      (and (= stage-event-source event-source)
+           (= stage-completion-event-kind event-kind)
+           (= no-reply-policy reply-policy))
+      {:type :stage-completion
+       :event-source event-source
+       :event-kind event-kind
+       :reply-policy reply-policy}
+
+      :else
+      {:type :invalid-event
+       :event-source event-source
+       :event-kind event-kind
+       :reply-policy reply-policy
+       :error "unknown-or-mixed-event-metadata"})))
+
+(def stage-wake-body-re
+  #"^Work complete for stage job (stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139})\s*$")
+(def request-id-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
+
+(defn stage-wake-job-id [entry]
+  (some-> (:body entry)
+          str/trim
+          (as-> body
+                (when-let [[_ job-id] (re-matches stage-wake-body-re body)]
+                  job-id))))
+
+(defn stage-completion-record? [entry]
+  (let [job-id (stage-wake-job-id entry)]
+    (and (= :stage-completion (:event-type entry))
+         (= stage-event-source (:event-source entry))
+         (= stage-completion-event-kind (:event-kind entry))
+         (= no-reply-policy (:reply-policy entry))
+         job-id
+         (= (:id entry) (str "req-" job-id))
+         (= (:header-id entry) (:id entry))
+         (= (:request-file-id entry) (:id entry)))))
 
 (def route-card-action-type "approve-route-card")
 (def route-proposal-id-re #"proposal-[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
@@ -481,7 +545,8 @@
 
 (defn render-request
   [{:strs [id status body response created_at updated_at role
-           thread_id source proposal_id author direction kind clarification_id
+           thread_id source event_source event_kind reply_policy
+           proposal_id author direction kind clarification_id
            reference_id attention_state answered_at answered_by withdrawn_at seen_at
            action_type action_proposal_id action_family action_project
            action_task_name action_reply_text action_label action_status]}]
@@ -490,6 +555,11 @@
        (when-not (str/blank? role) (str "role: " role "\n"))
        (when-not (str/blank? thread_id) (str "thread_id: " thread_id "\n"))
        (when-not (str/blank? source) (str "source: " source "\n"))
+       (when-not (str/blank? event_source)
+         (str "event_source: " event_source "\n"))
+       (when-not (str/blank? event_kind) (str "event_kind: " event_kind "\n"))
+       (when-not (str/blank? reply_policy)
+         (str "reply_policy: " reply_policy "\n"))
        (when-not (str/blank? proposal_id) (str "proposal_id: " proposal_id "\n"))
        (when-not (str/blank? author) (str "author: " author "\n"))
        (when-not (str/blank? direction) (str "direction: " direction "\n"))
@@ -590,6 +660,7 @@
 (defn request-entry [path]
   (let [m (parse-kv (slurp (str path)))]
     (let [action (stored-action m)
+          event (request-event-classification m)
           clarification-id (let [value (some-> (get m "clarification_id")
                                                str/trim not-empty)]
                              (when (valid-clarification-id? value) value))
@@ -604,6 +675,9 @@
                               (contains? #{"open" "answered" "withdrawn"}
                                          (get m "status")))]
       (cond-> {:id (get m "id")
+               :header-id (get m "id")
+               :request-file-id
+               (str/replace (fs/file-name path) #"\.request$" "")
                :status (get m "status")
                :role (get m "role")
                :body (or (get m "body") "")
@@ -616,6 +690,21 @@
 
         (safe-source (get m "source"))
         (assoc :source (safe-source (get m "source")))
+
+        (:event-source event)
+        (assoc :event-source (:event-source event))
+
+        (:event-kind event)
+        (assoc :event-kind (:event-kind event))
+
+        (:reply-policy event)
+        (assoc :reply-policy (:reply-policy event))
+
+        (:type event)
+        (assoc :event-type (:type event))
+
+        (:error event)
+        (assoc :event-error (:error event))
 
         (safe-proposal-id (get m "proposal_id"))
         (assoc :proposal_id (safe-proposal-id (get m "proposal_id")))
@@ -655,9 +744,8 @@
 
 (declare with-request-lock atomic-write-request!)
 
-(defn create-request!
-  ([root body] (create-request! root body nil))
-  ([root body requested-id]
+(defn create-request-record!
+  [root body requested-id expected-type event-source event-kind reply-policy]
    (when (str/blank? body)
      (exit! 1 "Missing request body"))
    (when (and requested-id
@@ -674,19 +762,50 @@
         (let [existing (or (when (fs/regular-file? file) (request-entry file))
                            (when (fs/regular-file? done) (request-entry done)))]
           (if existing
-            (if (= (str/trimr body) (str/trimr (:body existing)))
+            (if (and (= expected-type (:event-type existing))
+                     (= (str/trimr body) (str/trimr (:body existing))))
               existing
               (exit! 1 (str "Request " id
-                            " already exists with different text")))
+                            " already exists with different content or event kind")))
             (do
               (fs/create-dirs (fs/parent file))
               (atomic-write-request!
                file {"id" id
                      "status" "pending"
                      "body" body
+                     "event_source" event-source
+                     "event_kind" event-kind
+                     "reply_policy" reply-policy
                      "created_at" now})
-              {:id id :status "pending" :body body
-               :response "" :created_at now}))))))))
+              {:id id
+               :header-id id
+               :request-file-id id
+               :status "pending"
+               :body body
+               :event-source event-source
+               :event-kind event-kind
+               :reply-policy reply-policy
+               :event-type expected-type
+               :response ""
+               :created_at now})))))))
+
+(defn create-request!
+  ([root body] (create-request! root body nil))
+  ([root body requested-id]
+   (create-request-record!
+    root body requested-id :operator-request
+    operator-event-source operator-event-kind required-reply-policy)))
+
+(defn create-stage-completion!
+  [root job-id]
+  (when-not (and (string? job-id)
+                 (re-matches #"stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139}"
+                             job-id))
+    (exit! 1 "Stage job id is invalid"))
+  (create-request-record!
+   root (str "Work complete for stage job " job-id)
+   (str "req-" job-id) :stage-completion
+   stage-event-source stage-completion-event-kind no-reply-policy))
 
 (defn find-pending [root id]
   (let [file (request-file (pending-dir root) id)]
@@ -837,6 +956,9 @@
    "updated_at" updated-at
    "thread_id" (:thread_id entry)
    "source" (:source entry)
+   "event_source" (:event-source entry)
+   "event_kind" (:event-kind entry)
+   "reply_policy" (:reply-policy entry)
    "proposal_id" (:proposal_id entry)
    "clarification_id" (:clarification_id entry)
    "action_type" (:type action)
@@ -862,17 +984,6 @@
       (fs/delete-if-exists src))
     (println "ANSWERED:" id)))
 
-(def stage-wake-body-re
-  #"^Work complete for stage job (stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139})\s*$")
-(def request-id-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
-
-(defn stage-wake-job-id [entry]
-  (some-> (:body entry)
-          str/trim
-          (as-> body
-                (when-let [[_ job-id] (re-matches stage-wake-body-re body)]
-                  job-id))))
-
 (defn complete-stage-wake! [root id origin-id]
   (try
     (with-request-lock
@@ -886,22 +997,25 @@
 
             (or (not (and (string? id)
                           (re-matches request-id-re id)))
-                (not (and (string? origin-id)
-                          (re-matches request-id-re origin-id)))
+                (and (some? origin-id)
+                     (not (and (string? origin-id)
+                               (re-matches request-id-re origin-id))))
                 (not (fs/regular-file? src)))
             false
 
             :else
             (let [entry (request-entry src)]
-              (if-not (stage-wake-job-id entry)
+              (if-not (and (= id (:request-file-id entry))
+                           (stage-completion-record? entry))
                 false
                 (let [now (timestamp)
                       headers {"id" id
                                "status" "done"
                                "body" (:body entry)
-                               "response"
-                               (str "Delivered to the project agent; final result "
-                                    "will be posted to request " origin-id ".")
+                               "event_source" (:event-source entry)
+                               "event_kind" (:event-kind entry)
+                               "reply_policy" (:reply-policy entry)
+                               "response" "Delivered to the project agent."
                                "created_at" (:created_at entry)
                                "updated_at" now}
                       _ (fs/create-dirs (fs/parent dest))
@@ -926,6 +1040,9 @@
   [root id answer-file approve-route-card without-route-card-action
    reply-with without-quick-reply]
   (let [src (find-pending root id)
+        entry (when src (request-entry src))
+        _ (when-not (= :operator-request (:event-type entry))
+            (exit! 1 (str "Request is not an answerable operator request: " id)))
         text (str/trim (slurp (str answer-file)))
         route-candidates (pending-route-proposal-candidates root text)
         invited-candidates (pending-approval-invitation-candidates root text)
@@ -1081,6 +1198,10 @@
                    body (or (parse-flag args "--body") "")
                    requested-id (parse-flag args "--id")]
                (println (:id (create-request! root body requested-id))))
+    "create-stage-event"
+    (let [root (or (parse-flag args "--root") (project-root))
+          job-id (parse-flag args "--job-id")]
+      (println (:id (create-stage-completion! root job-id))))
     "list" (let [root (or (parse-flag args "--root") (project-root))]
              (doseq [item (list-requests root)]
                (println (str (:id item) "\t" (:status item) "\t" (:body item)))))

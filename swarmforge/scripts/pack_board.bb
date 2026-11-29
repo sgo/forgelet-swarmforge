@@ -541,6 +541,9 @@
      (request-file root request-id)
      (str "id: " request-id "\n"
           "status: pending\n"
+          "event_source: operator\n"
+          "event_kind: operator-request\n"
+          "reply_policy: required\n"
           "created_at: " (timestamp) "\n"
           "\n"
           "New routed card: " name "\n"

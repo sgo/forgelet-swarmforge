@@ -15,6 +15,8 @@
 
 (load-file (str (fs/path (fs/parent *file*) "stage_jobs.bb")))
 
+(def script-dir (fs/parent *file*))
+
 (def usage-text
   (str "Usage:\n"
        "  stage list [--root DIR]\n"
@@ -1151,13 +1153,10 @@
 
 (defn queue-stage-job-wake!
   [root id handshake-status event-seq]
-  (let [request-id (str "req-" id)
-        request-script (fs/path (fs/parent *file*)
-                                "pack_dashboard_request.sh")
-        result (sh/sh (str request-script) "create"
+  (let [request-script (fs/path script-dir "pack_dashboard_request.sh")
+        result (sh/sh (str request-script) "create-stage-event"
                       "--root" (str root)
-                      "--id" request-id
-                      "--body" (str "Work complete for stage job " id))]
+                      "--job-id" id)]
     (if (zero? (:exit result))
       (stage-jobs/update-job!
        root id #(assoc %
