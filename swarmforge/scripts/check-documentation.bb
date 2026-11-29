@@ -81,8 +81,7 @@
     (when (empty? expected)
       (fail! (str "example " id " needs at least one :expect string")))
     (let [result (apply process/sh
-                        (concat command
-                                [{:dir (str root) :continue true}]))
+                        (cons {:dir (str root) :continue true} command))
           output (str (:out result) (:err result))]
       (when-not (zero? (:exit result))
         (fail! (str "example " id " exited " (:exit result) ":\n" output)))

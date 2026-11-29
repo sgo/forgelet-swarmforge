@@ -1556,7 +1556,8 @@
 
 (deftest a-manual-contract-runs-examples-and-detects-unowned-api-prose
   (let [forge (fixture-forge)
-        project (fs/path forge "projects" "agent-lib")]
+        project (fs/path forge "projects" "agent-lib")
+        spaced (fs/path forge "projects" "agent lib")]
     (try
       (is (zero? (:exit (run repo-root composer "--forge" (str forge)
                             "--profile" "library" "agent-lib"))))
@@ -1591,24 +1592,56 @@
                       :section "quick-start"
                       :command ["sh" "-c" "printf 'ready\\n'"]
                       :expect ["ready"]}
+                     {:id "plain"
+                      :section "quick-start"
+                      :command ["sh" "-c"
+                                "test \"$#\" -eq 1 && printf 'plain-argument\\n'"
+                                "_" "plain-argument"]
+                      :expect ["plain-argument"]}
+                     {:id "with-options"
+                      :section "quick-start"
+                      :command ["sh" "-c"
+                                "test \"$#\" -eq 2 && test \"$1\" = \"--literal-option\" && printf '%s\\n' \"$2\""
+                                "_" "--literal-option" "option-value"]
+                      :expect ["option-value"]}
+                     {:id "quoted"
+                      :section "quick-start"
+                      :command ["sh" "-c"
+                                "test \"$#\" -eq 1 && printf '<%s>\\n' \"$1\""
+                                "_" "quoted value"]
+                      :expect ["<quoted value>"]}
                      {:id "equality"
                       :section "equality"
                       :command ["sh" "-c" "printf 'true\\n'"]
                       :expect ["true"]}]}))
+      (is (= (slurp (str (fs/path repo-root
+                                  "swarmforge" "scripts"
+                                  "check-documentation.bb")))
+             (slurp (str (fs/path project
+                                  "swarmforge" "scripts"
+                                  "check-documentation.bb"))))
+          "the composed project owns the current shared checker")
       (let [check (run project "scripts/check-documentation.sh")]
         (is (zero? (:exit check)) (:err check))
-        (is (str/includes? (:out check) "2 executable examples passed"))
+        (is (str/includes? (:out check) "5 executable examples passed"))
         (is (fs/regular-file?
              (fs/path project "target" "documentation" "check.log"))))
 
-      (write-file (fs/path project "docs" "manual.md")
+      (fs/move project spaced)
+      (let [check (run spaced "scripts/check-documentation.sh")]
+        (is (zero? (:exit check))
+            (str "project paths with spaces must work\n" (:err check)))
+        (is (str/includes? (:out check) "5 executable examples passed")))
+
+      (write-file (fs/path spaced "docs" "manual.md")
                   "# Manual\n\n## Equality\n\nUse equality.\n")
-      (let [stale (run project "scripts/check-documentation.sh")]
+      (let [stale (run spaced "scripts/check-documentation.sh")]
         (is (not (zero? (:exit stale))))
         (is (str/includes? (str (:out stale) (:err stale))
                            "does not name public API Propositions.equal")))
       (finally
         (stop-agent-session! project)
+        (stop-agent-session! spaced)
         (delete-tree! forge)))))
 
 (deftest existing-java-projects-adopt-gherkin-mutation-only-after-opt-in
