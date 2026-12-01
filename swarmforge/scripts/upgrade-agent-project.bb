@@ -325,17 +325,20 @@
 
 (defn mcp-stage-grant-enabled? [root]
   (let [file (fs/path root ".swarmforge" "mcp" "stage-grants.json")
-        family (str (fs/file-name (fs/parent (fs/parent root))))
         project (str (fs/file-name root))]
     (try
       (and (fs/regular-file? file)
            (not (java.nio.file.Files/isSymbolicLink file))
-           (= "rw-------" (str (fs/posix-file-permissions file)))
+           (= #{java.nio.file.attribute.PosixFilePermission/OWNER_READ
+                java.nio.file.attribute.PosixFilePermission/OWNER_WRITE}
+              (fs/posix-file-permissions file))
            (let [grant (json/parse-string (slurp (str file)) true)
+                 family (:family grant)
                  stages (:stages grant)]
              (and (map? grant)
                   (= #{:family :project :stages} (set (keys grant)))
-                  (= family (:family grant))
+                  (string? family)
+                  (re-matches #"[A-Za-z0-9][A-Za-z0-9._-]{0,127}" family)
                   (= project (:project grant))
                   (vector? stages)
                   (seq stages)

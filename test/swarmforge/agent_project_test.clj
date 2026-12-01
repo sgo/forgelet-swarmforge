@@ -2725,6 +2725,20 @@
         (let [upgraded (run repo-root composer "--upgrade" "agent"
                             "--forge" (str forge))]
           (is (zero? (:exit upgraded)) (str (:err upgraded) (:out upgraded))))
+        (write-file (fs/path project ".swarmforge/mcp/stage-grants.json")
+                    (json/generate-string
+                     {:family "forgelet"
+                      :project "agent"
+                      :stages [{:name "spec" :timeoutSeconds 600}]}))
+        (fs/set-posix-file-permissions
+         (fs/path project ".swarmforge/mcp/stage-grants.json") "rw-------")
+        (is (zero? (:exit
+                    (run repo-root composer "--upgrade" "agent"
+                         "--forge" (str forge)))))
+        (is (str/includes? (slurp (str (fs/path project "AGENTS.md")))
+                           "This project is MCP-first."))
+        (is (str/includes? (slurp (str (fs/path project "STAGES.md")))
+                           "`stage_job_launch`"))
         (is (not (fs/exists? (fs/path project "swarmforge/scripts/stage.sh"))))
         (is (not (fs/exists? (fs/path project "swarmforge/scripts/stage.bb"))))
         (is (= stages-before (slurp (str (fs/path project "stages.edn")))))
