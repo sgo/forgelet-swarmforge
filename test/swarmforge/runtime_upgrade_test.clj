@@ -43,6 +43,36 @@
 (defn parse-json [result]
   (json/parse-string (:out result) true))
 
+(defn sha256-text [text]
+  (let [digest (java.security.MessageDigest/getInstance "SHA-256")]
+    (apply str
+           (map #(format "%02x" (bit-and (int %) 0xff))
+                (.digest digest (.getBytes (str text) "UTF-8"))))))
+
+(defn sha256-file [path]
+  (let [digest (java.security.MessageDigest/getInstance "SHA-256")]
+    (apply str
+           (map #(format "%02x" (bit-and (int %) 0xff))
+                (.digest digest (java.nio.file.Files/readAllBytes
+                                 (.toPath (fs/file path))))))))
+
+(defn file-digest [files]
+  (str "sha256:"
+       (sha256-text
+        (str/join "\n" (map (fn [[path hash]] (str path "\t" hash)) files)))))
+
+(defn write-legacy-root-manifest! [forge recorded-swarm-hash]
+  (let [manifest-file (fs/path forge ".swarmforge/runtime-manifest.edn")
+        manifest (edn/read-string (slurp (str manifest-file)))]
+    (let [files (conj (vec (:files manifest))
+                      ["swarm" recorded-swarm-hash])
+          legacy (-> manifest
+                     (dissoc :entrypoint_owner :entrypoint_files)
+                     (assoc :files files
+                            :digest (file-digest files)))]
+      (write-file manifest-file (pr-str legacy))
+      legacy)))
+
 (defn wait-until [predicate timeout-ms]
   (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
     (loop []
@@ -92,7 +122,11 @@
                   (str name "\n")))
     (write-file (fs/path source "swarmforge/constitution.prompt") "Constitution.\n")
     (write-file (fs/path source "swarmforge/roles/lieutenant.prompt") "Lieutenant.\n")
-    (write-file (fs/path source "swarm") "#!/bin/sh\n")
+    (fs/create-dirs (fs/path source "swarmforge/launchers/forge-root"))
+    (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+             (fs/path source "swarmforge/launchers/forge-root/swarm"))
+    (write-file (fs/path source "swarm")
+                "#!/bin/sh\nexec bb swarmforge/scripts/agent-runner.bb\n")
     (write-file (fs/path source "swarmforge/scripts/runtime-marker")
                 "${FAKE_RUNTIME_CONTENT:-v1}\n")
     (write-file (fs/path source "swarmforge/skills/shared/SKILL.md") "shared\n")
@@ -128,7 +162,13 @@
             "printf '#!/bin/sh\\n# bridge installed adapter\\n'"
             " > swarmforge/scripts/matrix-bridge.sh; fi\n"
             "printf '%s\\n' \"${FAKE_RUNTIME_CONTENT:-v1}\" > swarmforge/scripts/runtime-marker\n"
-            "printf '#!/bin/sh\\n' > swarm\n"
+            "case \"$1\" in\n"
+            "  project-manager|lieutenant)\n"
+            "    cp " (str (fs/path source "swarmforge/launchers/forge-root/swarm"))
+            " swarm ;;\n"
+            "  *) printf '#!/bin/sh\\n# pack launcher\\n' > swarm ;;\n"
+            "esac\n"
+            "chmod +x swarm\n"
             "printf 'Constitution.\\n' > swarmforge/constitution.prompt\n"
             "printf 'Lieutenant.\\n' > swarmforge/roles/lieutenant.prompt\n"
             "for name in engineering.prompt workflow.prompt handoffs.prompt "
@@ -302,7 +342,11 @@
                   (str name "\n")))
     (write-file (fs/path base "swarmforge/constitution.prompt") "Constitution.\n")
     (write-file (fs/path base "swarmforge/roles/lieutenant.prompt") "Lieutenant.\n")
-    (write-file (fs/path base "swarm") "#!/bin/sh\n")
+    (fs/create-dirs (fs/path base "swarmforge/launchers/forge-root"))
+    (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+             (fs/path base "swarmforge/launchers/forge-root/swarm"))
+    (write-file (fs/path base "swarm")
+                "#!/bin/sh\nexec bb swarmforge/scripts/agent-runner.bb\n")
     (doseq [name ["two-pack" "four-pack" "six-pack"]]
       (write-file (fs/path packs name "swarm") "#!/bin/sh\n")
       (write-file (fs/path packs name "swarmforge/swarmforge.conf")
@@ -331,7 +375,10 @@
       (let [manifest (clojure.edn/read-string (slurp (str manifest-file)))]
         (is (= base-commit (:source_commit manifest)))
         (is (= "project-manager" (:product manifest)))
+        (is (= "forge-root" (:entrypoint_owner manifest)))
         (is (str/starts-with? (:digest manifest) "sha256:"))
+        (is (not-any? #(= "swarm" (first %)) (:files manifest)))
+        (is (= ["swarm"] (mapv first (:entrypoint_files manifest))))
         (is (some #(= "swarmforge/scripts/forge_runtime_upgrade.bb" (first %))
                   (:files manifest)))))))
 
@@ -369,6 +416,45 @@
       (is (not (zero? (:exit unknown))))
       (is (= "unknown" (:status body)))
       (is (str/includes? (:reason body) "manifest")))))
+
+(deftest runtime-upgrade-migrates-a-project-launcher-to-the-forge-entrypoint
+  (let [{:keys [forge] :as fixture} (forge-fixture!)
+        project-launcher
+        "#!/usr/bin/env zsh\nexec bb \"$SCRIPT_DIR/swarmforge/scripts/agent-runner.bb\" --root \"$SCRIPT_DIR\" \"$@\"\n"
+        family-launcher
+        (slurp (str (fs/path repo-root "swarmforge/launchers/forge-root/swarm")))]
+    (write-file (fs/path forge "swarm") project-launcher)
+    (write-legacy-root-manifest! forge (sha256-text project-launcher))
+
+    (let [before (parse-json (status! fixture {}))]
+      (is (= "behind" (:status before)))
+      (is (some #(and (= "swarm" (:path %))
+                      (= "updated" (:change %)))
+                (get-in before [:changes :items]))))
+
+    (let [applied (parse-json (apply! fixture {}))
+          manifest (edn/read-string
+                    (slurp (str (fs/path forge
+                                         ".swarmforge/runtime-manifest.edn"))))]
+      (is (= "current" (:status applied)) (:out applied))
+      (is (= family-launcher (slurp (str (fs/path forge "swarm")))))
+      (is (= "forge-root" (:entrypoint_owner manifest)))
+      (is (= ["swarm"] (mapv first (:entrypoint_files manifest))))
+      (is (not-any? #(= "swarm" (first %)) (:files manifest))))
+
+    ;; A root restored by hand can still carry the old wrong hash in its
+    ;; manifest. Applying the current runtime records the correct owner and
+    ;; leaves the already-correct launcher bytes in place.
+    (write-legacy-root-manifest! forge (sha256-text project-launcher))
+    (is (= "behind" (:status (parse-json (status! fixture {})))))
+    (let [applied (parse-json (apply! fixture {}))
+          manifest (edn/read-string
+                    (slurp (str (fs/path forge
+                                         ".swarmforge/runtime-manifest.edn"))))]
+      (is (= "current" (:status applied)) (:out applied))
+      (is (= family-launcher (slurp (str (fs/path forge "swarm")))))
+      (is (= (sha256-text family-launcher)
+             (second (first (:entrypoint_files manifest))))))))
 
 (deftest runtime-status-reports-unavailable-source
   (let [{:keys [source] :as fixture} (forge-fixture!)]

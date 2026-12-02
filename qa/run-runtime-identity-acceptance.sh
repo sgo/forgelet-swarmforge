@@ -125,7 +125,9 @@ bb -e '
 
 (let [[commit target source manifest-path] *command-line-args*
       manifest (edn/read-string (slurp manifest-path))
-      files (:files manifest)
+      layer-files (:files manifest)
+      entrypoint-files (:entrypoint_files manifest)
+      files (vec (concat layer-files entrypoint-files))
       digest-text (str/join "\n" (map (fn [[path hash]]
                                        (str path "\t" hash))
                                      files))
@@ -142,7 +144,11 @@ bb -e '
     (throw (ex-info "bridge policy evidence is missing" {})))
   (when-not (:skip_build_and_install policy)
     (throw (ex-info "bridge installation was not skipped" {})))
-  (doseq [[relative expected] files]
+  (when-not (= "forge-root" (:entrypoint_owner manifest))
+    (throw (ex-info "forge root entrypoint ownership is missing" {})))
+  (when-not (= ["swarm"] (mapv first entrypoint-files))
+    (throw (ex-info "forge root entrypoint is not recorded separately" {})))
+  (doseq [[relative expected] layer-files]
     (let [installed (fs/path target relative)
           sourced (fs/path source relative)]
       (when-not (fs/regular-file? installed)
@@ -153,9 +159,24 @@ bb -e '
         (throw (ex-info (str "installed hash differs: " relative) {})))
       (when-not (= (sha sourced) (sha installed))
         (throw (ex-info (str "installed bytes differ from source: " relative) {})))))
+  (doseq [[relative expected] entrypoint-files]
+    (let [installed (fs/path target relative)]
+      (when-not (fs/regular-file? installed)
+        (throw (ex-info (str "installed product entrypoint is missing: " relative) {})))
+      (when-not (= expected (sha installed))
+        (throw (ex-info (str "installed entrypoint hash differs: " relative) {})))
+      (when-not (str/includes? (slurp (str installed))
+                               "swarmforge/scripts/swarmforge.sh")
+        (throw (ex-info "forge root entrypoint does not invoke swarmforge.sh" {})))))
   (println (str "runtime identity digest: " (:digest manifest)))
-  (println (str "runtime files verified: " (count files))))
+  (println (str "shared runtime files verified: " (count layer-files)))
+  (println (str "product entrypoints verified: " (count entrypoint-files))))
 ' "$source_commit" "$target" "$source_repo" "$manifest"
+
+[[ "$(cat "$source_repo/swarm")" == *"agent-runner.bb"* ]] || {
+  echo "runtime identity acceptance: layer project launcher is not the single-agent launcher" >&2
+  exit 1
+}
 
 [[ ! -e "$target/projects/forgelet-bridge" ]] || {
   echo "runtime identity acceptance: bridge installation was not skipped" >&2

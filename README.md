@@ -138,6 +138,14 @@ helper it must be a clean Git checkout. `SWARMFORGE_SOURCE_COMMIT` may pin an
 exact commit already present in that local checkout. Conflicting or mixed
 sources fail before the forge is composed.
 
+Forge roots and single-agent projects have different entry points. A composed
+Project Manager or Lieutenant forge runs `./swarm`, which executes
+`swarmforge/scripts/swarmforge.sh`; the layer repository's own `./swarm` remains
+its single-agent project launcher and executes `agent-runner.bb`. The composed
+forge launcher is product-owned, while every file under `swarmforge/scripts`
+and the other shared runtime files still come from the one resolved layer
+commit.
+
 The same command composes the bridge, because a forge that cannot reach a phone
 is half a forge. It downloads this family's bridge,
 [`forgelet-bridge`](https://github.com/sgo/forgelet-bridge), builds it on the
@@ -162,11 +170,15 @@ Every successful `get-swarm-forge` composition writes
 `.swarmforge/runtime-manifest.edn` as the forge's local runtime identity. The
 manifest records the product, the canonical Forgelet source commit and a
 SHA-256 digest over the layer-owned shared files that were actually composed.
-Its file list is authoritative: it includes shared scripts, the five shared
-constitution articles, `constitution.prompt`, the layer Lieutenant prompt, root
-`swarm` and layer-carried skills. Runtime state, project trees, packs,
-`swarmforge/swarmforge.conf`, `local-lieutenant.prompt`, forge-owned skills and
-untracked local files are outside the digest.
+Its shared file list includes shared scripts, the five shared constitution
+articles, `constitution.prompt`, the layer Lieutenant prompt and layer-carried
+skills. The root `swarm` entry point is recorded separately under
+`entrypoint_files` with product-specific ownership: `forge-root` for Project
+Manager and Lieutenant, and `pack` for a pack composition. The layer project's
+own `swarm` is never compared with or copied over a forge root. Runtime state,
+project trees, packs, `swarmforge/swarmforge.conf`,
+`local-lieutenant.prompt`, forge-owned skills and untracked local files are
+outside the digest.
 
 One command reports and applies the contract for a managed forge:
 
@@ -185,6 +197,11 @@ naming active cards, bounded shared-file changes and the open single-agent
 projects requiring a project-template upgrade. Status also stages a disposable
 composition under the forge's runtime-upgrade state to compute the available
 identity; it never modifies the source layer or projects.
+
+A manifest written before the entrypoint split is still readable. If it records
+the layer project's `agent-runner.bb` launcher as root `swarm`, status reports
+the forge behind and apply repairs the forge-root launcher or preserves an
+already-correct one while writing the current product-owned manifest.
 
 Forge-root upgrades use one bridge policy for both that check and apply:
 bridge build and installation are skipped, the installed adapter is preserved,
@@ -211,9 +228,10 @@ qa/run-runtime-identity-acceptance.sh
 ```
 
 It clones one explicit source commit into this checkout's `tmp/`, composes from
-that local source with bridge installation skipped, and verifies every manifest
-file, the digest, source commit and bridge policy evidence. It reads no live
-Host token or bridge configuration and contacts no Host or Matrix endpoint.
+that local source with bridge installation skipped, and verifies every shared
+manifest file against the source, the product-owned entry point, the digest,
+source commit and bridge policy evidence. It reads no live Host token or bridge
+configuration and contacts no Host or Matrix endpoint.
 Creating a real app or Family through a released Host is operator acceptance
 and runs only when the operator explicitly requests it.
 
@@ -229,6 +247,10 @@ checkout:
 ```sh
 ./get-agent-project <name> --forge <forge-root> [--agent codex|claude|copilot|grok]
 ```
+
+The nested project's `swarm` launcher belongs to that project and executes
+`agent-runner.bb`. It is independent of the forge root's family launcher and is
+never rewritten by forge runtime composition or upgrade.
 
 The default `generic` template chooses no language or build tool. It creates
 the single-agent shell, mission, selected agent, Git, board/messaging runtime,

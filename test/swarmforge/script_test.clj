@@ -2840,6 +2840,9 @@
       (write-file (fs/path base "swarmforge/constitution/articles/engineering.prompt") "ENG\n")
       (write-file (fs/path base "swarmforge/constitution/articles/workflow.prompt") "WF\n")
       (write-file (fs/path base "swarmforge/constitution/articles/handoffs.prompt") "HO\n")
+      (fs/create-dirs (fs/path base "swarmforge/launchers/forge-root"))
+      (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+               (fs/path base "swarmforge/launchers/forge-root/swarm"))
       (write-file (fs/path base "swarm") "#!/bin/sh\necho swarm\n")
       (doseq [pack-name ["two-pack" "four-pack" "six-pack"]]
         (let [pack (fs/path packs pack-name)]
@@ -2871,6 +2874,74 @@
         (fs/delete-tree base)
         (fs/delete-tree packs)
         (fs/delete-tree bridge)))))
+
+(deftest get-swarm-forge-separates-forge-and-single-agent-launchers
+  (let [host (tmp-dir)
+        base (tmp-dir)
+        packs (tmp-dir)
+        project-launcher
+        (str "#!/usr/bin/env zsh\n"
+             "set -euo pipefail\n"
+             "SCRIPT_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+             "exec bb \"$SCRIPT_DIR/swarmforge/scripts/agent-runner.bb\""
+             " --root \"$SCRIPT_DIR\" \"$@\"\n")
+        family-launcher
+        (slurp (str (fs/path repo-root "swarmforge/launchers/forge-root/swarm")))
+        nested-launcher (fs/path host "projects" "existing" "swarm")]
+    (try
+      (fs/copy-tree (fs/path repo-root "swarmforge/scripts")
+                    (fs/path base "swarmforge/scripts")
+                    {:replace-existing true})
+      (fs/create-dirs (fs/path base "swarmforge/launchers/forge-root"))
+      (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+               (fs/path base "swarmforge/launchers/forge-root/swarm"))
+      (write-file (fs/path base "swarmforge/constitution.prompt")
+                  "Constitution.\n")
+      (write-file (fs/path base "swarmforge/roles/lieutenant.prompt")
+                  "Lieutenant.\n")
+      (doseq [name ["engineering.prompt" "workflow.prompt" "handoffs.prompt"
+                    "privacy.prompt" "stopping-without-finishing.prompt"]]
+        (write-file (fs/path base "swarmforge/constitution/articles" name)
+                    (str name "\n")))
+      (write-file (fs/path base "swarm") project-launcher)
+      (fs/set-posix-file-permissions (fs/path base "swarm") "rwxr-xr-x")
+      (write-file (fs/path packs "swarmforge/swarmforge.conf")
+                  "window coder codex master\n")
+      (write-file (fs/path packs "swarmforge/roles/coder.prompt")
+                  "Coder.\n")
+      (write-file nested-launcher project-launcher)
+      (fs/set-posix-file-permissions nested-launcher "rwxr-xr-x")
+      (run {:dir base} "git" "init" "-q")
+      (run {:dir base} "git" "config" "user.email" "test@example.com")
+      (run {:dir base} "git" "config" "user.name" "Test User")
+      (run {:dir base} "git" "add" ".")
+      (run {:dir base} "git" "commit" "-q" "-m" "layer")
+
+      (let [result
+            (run {:dir host
+                  :env {"SWARMFORGE_BASE_DIR" (str base)
+                        "SWARMFORGE_PACKS_DIR" (str packs)
+                        "SWARMFORGE_SKIP_BRIDGE" "1"
+                        "SWARMFORGE_NO_SELF_UPDATE" "1"}}
+                 (str (fs/path repo-root "get-swarm-forge"))
+                 "lieutenant")
+            manifest (edn/read-string
+                      (slurp (str (fs/path host
+                                           ".swarmforge/runtime-manifest.edn"))))]
+        (is (zero? (:exit result)) (str (:err result) (:out result)))
+        (is (= family-launcher (slurp (str (fs/path host "swarm")))))
+        (is (str/includes? (slurp (str (fs/path host "swarm")))
+                           "swarmforge/scripts/swarmforge.sh"))
+        (is (str/includes? (slurp (str (fs/path base "swarm")))
+                           "agent-runner.bb"))
+        (is (= project-launcher (slurp (str nested-launcher))))
+        (is (= "forge-root" (:entrypoint_owner manifest)))
+        (is (= ["swarm"] (mapv first (:entrypoint_files manifest))))
+        (is (not-any? #(= "swarm" (first %)) (:files manifest))))
+      (finally
+        (fs/delete-tree host)
+        (fs/delete-tree base)
+        (fs/delete-tree packs)))))
 
 (deftest get-swarm-forge-rejects-conflicting-layer-sources-before-composition
   (let [host (tmp-dir)
@@ -3019,8 +3090,9 @@
           (is (= "OLD-DOORBELL\n"
                  (slurp (str (fs/path host
                                       "swarmforge/scripts/doorbell.bb")))))
-          (is (= "#!/bin/sh\necho old\n"
-                 (slurp (str (fs/path host "swarm")))))))
+          (is (= "#!/bin/sh\necho pack\n"
+                 (slurp (str (fs/path host "swarm")))))
+          (is (= "pack" (:entrypoint_owner manifest)))))
       (finally
         (fs/delete-tree root)))))
 
@@ -3081,6 +3153,9 @@
       (write-file (fs/path base "swarmforge/constitution/articles/engineering.prompt") "MAIN-ENGINEERING\n")
       (write-file (fs/path base "swarmforge/constitution/articles/workflow.prompt") "MAIN-WORKFLOW\n")
       (write-file (fs/path base "swarmforge/constitution/articles/handoffs.prompt") "MAIN-HANDOFFS\n")
+      (fs/create-dirs (fs/path base "swarmforge/launchers/forge-root"))
+      (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+               (fs/path base "swarmforge/launchers/forge-root/swarm"))
       (write-file (fs/path base "swarm") "#!/bin/sh\necho swarm\n")
       (doseq [pack-name ["two-pack" "four-pack" "six-pack"]]
         (let [pack (fs/path packs pack-name)]
@@ -3166,6 +3241,9 @@
       (write-file (fs/path base "swarmforge/swarmforge.conf") "# Lieutenant grok\n")
       (doseq [name ["engineering.prompt" "workflow.prompt" "handoffs.prompt"]]
         (write-file (fs/path base "swarmforge/constitution/articles" name) (str name "\n")))
+      (fs/create-dirs (fs/path base "swarmforge/launchers/forge-root"))
+      (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+               (fs/path base "swarmforge/launchers/forge-root/swarm"))
       (doseq [pack-name ["two-pack" "four-pack" "six-pack"]]
         (let [pack (fs/path packs pack-name)]
           (write-file (fs/path pack "swarm") "#!/bin/sh\necho swarm\n")
@@ -3290,6 +3368,9 @@
       (write-file (fs/path base "swarmforge/constitution/articles/workflow.prompt") "MAIN-WORKFLOW\n")
       (write-file (fs/path base "swarmforge/constitution/articles/handoffs.prompt") "MAIN-HANDOFFS\n")
       (write-file (fs/path base "swarmforge/constitution/articles/privacy.prompt") "MAIN-PRIVACY\n")
+      (fs/create-dirs (fs/path base "swarmforge/launchers/forge-root"))
+      (fs/copy (fs/path repo-root "swarmforge/launchers/forge-root/swarm")
+               (fs/path base "swarmforge/launchers/forge-root/swarm"))
       (doseq [pack-name ["two-pack" "four-pack" "six-pack"]]
         (let [pack (fs/path packs pack-name)]
           (write-file (fs/path pack "swarm") "#!/bin/sh\necho swarm\n")

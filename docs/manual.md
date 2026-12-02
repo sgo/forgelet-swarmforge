@@ -11,6 +11,13 @@ operator-visible model.
 successful composition writes `.swarmforge/runtime-manifest.edn` with the
 product, source commit and a SHA-256 digest over layer-owned files.
 
+The layer repository's own `swarm` is the single-agent project launcher and
+executes `agent-runner.bb`. A Project Manager or Lieutenant forge root instead
+gets a product-owned `swarm` that executes
+`swarmforge/scripts/swarmforge.sh`. The shared-layer overlay never copies the
+layer project's launcher, and a nested single-agent project keeps its own
+`agent-runner.bb` launcher.
+
 Lieutenant composition puts the project template under
 `.swarmforge/project-pack`. That marker identifies a modern Lieutenant Family
 without requiring a top-level `packs/` directory. Legacy Families with
@@ -25,6 +32,12 @@ clean Git-backed `SWARMFORGE_BASE_DIR`. Those selectors are mutually exclusive.
 The composition compares every layer-owned installed file with the resolved
 source and fails before writing a runtime claim if any content differs.
 
+The root entry point is recorded separately as `entrypoint_files` with an
+`entrypoint_owner` of `forge-root` or `pack`. It contributes to the runtime
+digest but is not a layer-shared file. Forge roots are checked against the
+dedicated forge-root launcher template; pack composition keeps the pack
+launcher.
+
 `SWARMFORGE_SKIP_BRIDGE=1` omits bridge build and installation while preserving
 an adapter already installed by the bridge.
 
@@ -34,6 +47,10 @@ an adapter already installed by the bridge.
 the available digest without changing projects. `forge_runtime_upgrade.sh apply`
 rechecks that identity, refuses busy projects, applies project-template
 upgrades, reopens the original projects and verifies health.
+
+Legacy manifests that still list the layer project's `agent-runner.bb` launcher
+as root `swarm` remain readable. They classify as behind and migrate on apply,
+either repairing the root launcher or preserving one that is already correct.
 
 Runtime upgrades use the explicit `bridge_policy` reported in status and
 operation records. The current `preserve-installed-bridge-v1` policy skips
@@ -59,10 +76,11 @@ qa/run-runtime-identity-acceptance.sh
 ```
 
 The script clones the explicit source commit locally and composes with bridge
-installation disabled. It verifies the manifest source, all file hashes,
-digest and bridge-policy evidence, then removes its complete fixture tree on
-success, failure, timeout or interruption. Live bridge configuration, control
-state, homeserver data and operator invitations are outside this boundary.
+installation disabled. It verifies the manifest source, all shared-file hashes,
+the separate forge-root entry point, digest and bridge-policy evidence, then
+removes its complete fixture tree on success, failure, timeout or interruption.
+Live bridge configuration, control state, homeserver data and operator
+invitations are outside this boundary.
 Real app/Host creation is a separately invoked operator acceptance check after
 release.
 

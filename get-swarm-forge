@@ -249,11 +249,18 @@ copy_shared_runtime() {
   local src="$1"
   copy_shared_scripts_and_articles "$src"
   copy_shared_skills "$src"
-  [[ -f "$src/swarm" ]] && cp "$src/swarm" swarm
   [[ -f "$src/swarmforge/constitution.prompt" ]] \
     && cp "$src/swarmforge/constitution.prompt" swarmforge/constitution.prompt
   [[ -f "$src/swarmforge/roles/lieutenant.prompt" ]] \
     && cp "$src/swarmforge/roles/lieutenant.prompt" swarmforge/roles/lieutenant.prompt
+}
+
+install_forge_root_launcher() {
+  local src="$1"
+  local launcher="$src/swarmforge/launchers/forge-root/swarm"
+  [[ -f "$launcher" ]] || fail_missing "swarmforge/launchers/forge-root/swarm in $src"
+  cp "$launcher" swarm
+  chmod +x swarm
 }
 
 copy_host_files() {
@@ -449,8 +456,16 @@ compare_runtime_tree() {
 verify_composed_runtime() {
   local layer="$1" relative
   verify_layer_identity "$layer" "$composed_layer_commit"
+  [[ -f swarm && -x swarm ]] \
+    || fail_source "composition did not install an executable root launcher"
+  if [[ "$product" == project-manager || "$product" == lieutenant ]]; then
+    local root_launcher="$layer/swarmforge/launchers/forge-root/swarm"
+    [[ -f "$root_launcher" ]] \
+      || fail_source "the resolved layer is missing swarmforge/launchers/forge-root/swarm"
+    cmp -s "$root_launcher" swarm \
+      || fail_source "installed forge root launcher does not match source commit $composed_layer_commit"
+  fi
   for relative in \
-    swarm \
     swarmforge/constitution.prompt \
     swarmforge/roles/lieutenant.prompt \
     swarmforge/constitution/articles/engineering.prompt \
@@ -737,6 +752,10 @@ copy_host_files "$host_dir"
 # overlaid last and wins for every shared runtime file: the product keeps its
 # configuration, roles, and scaffolding.
 copy_shared_runtime "$layer_dir"
+
+if [[ "$product" == project-manager || "$product" == lieutenant ]]; then
+  install_forge_root_launcher "$layer_dir"
+fi
 
 overlay_lieutenant_prompt "$host_dir" "$main_dir"
 seed_local_lieutenant_prompt "$host_dir" "$main_dir"

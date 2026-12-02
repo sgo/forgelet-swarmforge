@@ -179,6 +179,9 @@
         (is (fs/regular-file? (fs/path project "stages.edn")))
         (is (fs/regular-file? (fs/path project "STAGES.md")))
         (is (fs/regular-file? (fs/path project "AGENTS.md")))
+        (is (str/includes?
+             (slurp (str (fs/path project "swarm")))
+             "swarmforge/scripts/agent-runner.bb"))
         (doseq [file ["AGENTS.md" "STAGES.md"]]
           (is (str/includes?
                (slurp (str (fs/path project file)))

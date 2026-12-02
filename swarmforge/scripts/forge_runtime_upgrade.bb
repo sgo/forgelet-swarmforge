@@ -20,6 +20,8 @@
 (def max-upgrade-lines 20)
 (def products #{"two-pack" "four-pack" "six-pack"
                 "project-manager" "lieutenant"})
+(def forge-root-products #{"project-manager" "lieutenant"})
+(def root-entrypoint "swarm")
 (def source-commit-re #"[0-9a-f]{40}")
 (def digest-re #"sha256:[0-9a-f]{64}")
 (def file-hash-re #"[0-9a-f]{64}")
@@ -136,8 +138,7 @@
 (defn layer-shared-files [source]
   (let [source (fs/absolutize source)
         files (concat
-               ["swarm"
-                "swarmforge/constitution.prompt"
+               ["swarmforge/constitution.prompt"
                 "swarmforge/roles/lieutenant.prompt"]
                (map #(str "swarmforge/constitution/articles/" %)
                     shared-articles)
@@ -149,6 +150,13 @@
          (filter safe-relative-path?)
          sort
          vec)))
+
+(defn entrypoint-owner [product]
+  (if (forge-root-products product) "forge-root" "pack"))
+
+(defn entrypoint-template [source product]
+  (when (forge-root-products product)
+    (fs/path source "swarmforge" "launchers" "forge-root" root-entrypoint)))
 
 (defn digest-files [files]
   (sha256-text
@@ -164,6 +172,31 @@
             [relative (sha256-file file)]))
         (layer-shared-files source)))
 
+(defn entrypoint-files [target source product]
+  (let [target (fs/path target root-entrypoint)
+        template (entrypoint-template source product)]
+    (when template
+      (when-not (fs/regular-file? template)
+        (throw (ex-info "Forge root launcher template is missing"
+                        {:kind :missing-entrypoint-template
+                         :path (str template)})))
+      (when-not (fs/regular-file? target)
+        (throw (ex-info "Composed forge root launcher is missing"
+                        {:kind :missing-entrypoint
+                         :path root-entrypoint})))
+      (when-not (= (sha256-file template) (sha256-file target))
+        (throw (ex-info "Composed forge root launcher does not match its product template"
+                        {:kind :entrypoint-mismatch
+                         :path root-entrypoint}))))
+    (when-not (fs/regular-file? target)
+      (throw (ex-info "Composed product root launcher is missing"
+                      {:kind :missing-entrypoint
+                       :path root-entrypoint})))
+    [[root-entrypoint (sha256-file target)]]))
+
+(defn manifest-files [manifest]
+  (vec (concat (:files manifest) (:entrypoint_files manifest))))
+
 (def manifest-excludes
   ["projects"
    "packs"
@@ -176,11 +209,15 @@
 (defn write-manifest! [root source product source-commit & [bridge-policy]]
   (let [root (fs/absolutize root)
         files (composition-files root source)
+        entrypoint (entrypoint-files root source product)
+        all-files (vec (concat files entrypoint))
         manifest (cond-> {:version manifest-version
                           :product product
                           :source_commit source-commit
-                          :digest (str "sha256:" (digest-files files))
+                          :digest (str "sha256:" (digest-files all-files))
                           :files files
+                          :entrypoint_owner (entrypoint-owner product)
+                          :entrypoint_files entrypoint
                           :excludes manifest-excludes}
                    bridge-policy (assoc :bridge_policy bridge-policy))
         file (fs/path root ".swarmforge" "runtime-manifest.edn")]
@@ -191,6 +228,32 @@
       (fs/move tmp file {:replace-existing true :atomic-move true}))
     manifest))
 
+(defn file-list-problem [files]
+  (cond
+    (not (vector? files))
+    "installed manifest file list is malformed"
+    (not (every? (fn [entry]
+                   (and (vector? entry)
+                        (= 2 (count entry))
+                        (safe-relative-path? (first entry))
+                        (re-matches file-hash-re (str (second entry)))))
+                 files))
+    "installed manifest file list is malformed"
+    :else nil))
+
+(defn entrypoint-list-problem [manifest]
+  (when (contains? manifest :entrypoint_files)
+    (let [files (:entrypoint_files manifest)
+          expected-owner (entrypoint-owner (:product manifest))]
+      (cond
+        (not= expected-owner (:entrypoint_owner manifest))
+        "installed manifest entrypoint owner is invalid"
+        (some? (file-list-problem files))
+        "installed manifest entrypoint file list is malformed"
+        (not= [root-entrypoint] (mapv first files))
+        "installed manifest entrypoint file list is malformed"
+        :else nil))))
+
 (defn manifest-problem [manifest]
   (cond
     (not (map? manifest)) "installed manifest is malformed"
@@ -200,16 +263,10 @@
     "installed manifest source commit is invalid"
     (not (re-matches digest-re (str (:digest manifest))))
     "installed manifest digest is invalid"
-    (not (vector? (:files manifest))) "installed manifest file list is malformed"
-    (not (every? (fn [entry]
-                   (and (vector? entry)
-                        (= 2 (count entry))
-                        (safe-relative-path? (first entry))
-                        (re-matches file-hash-re (str (second entry)))))
-                 (:files manifest)))
-    "installed manifest file list is malformed"
+    (file-list-problem (:files manifest))
+    (entrypoint-list-problem manifest)
     (not= (:digest manifest)
-          (str "sha256:" (digest-files (:files manifest))))
+          (str "sha256:" (digest-files (manifest-files manifest))))
     "installed manifest digest does not match its file list"
     (and (contains? manifest :bridge_policy)
          (bridge-policy-problem (:bridge_policy manifest)))
@@ -429,8 +486,8 @@
          :errors (vec (take max-blockers (:errors checked)))}))))
 
 (defn change-list [installed available]
-  (let [left (into {} (:files installed))
-        right (into {} (:files available))
+  (let [left (into {} (manifest-files installed))
+        right (into {} (manifest-files available))
         paths (sort (into (set (keys left)) (set (keys right))))
         changes (keep (fn [path]
                         (let [a (get left path)
@@ -468,7 +525,9 @@
         (if-not commit
           {:status "unavailable"
            :reason "published source commit is unavailable"
-           :installed (select-keys installed [:digest :source_commit :product])
+           :installed (select-keys installed
+                                   [:digest :source_commit :product
+                                    :entrypoint_owner])
            :available nil
            :idle (:idle idle)
            :open_count (:open_count idle)
@@ -492,8 +551,12 @@
               {:status status
                :reason (when (= status "unavailable")
                          "project template upgrade check is unavailable")
-               :installed (select-keys installed [:digest :source_commit :product])
-               :available (select-keys available [:digest :source_commit :product])
+               :installed (select-keys installed
+                                       [:digest :source_commit :product
+                                        :entrypoint_owner])
+               :available (select-keys available
+                                       [:digest :source_commit :product
+                                        :entrypoint_owner])
                :idle (:idle idle)
                :open_count (:open_count idle)
                :blockers (:blockers idle)
@@ -505,7 +568,9 @@
             (catch Exception _
               {:status "unavailable"
                :reason "published composition could not be checked"
-               :installed (select-keys installed [:digest :source_commit :product])
+               :installed (select-keys installed
+                                       [:digest :source_commit :product
+                                        :entrypoint_owner])
                :available nil
                :idle (:idle idle)
                :open_count (:open_count idle)
