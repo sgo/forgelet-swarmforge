@@ -72,12 +72,14 @@ the runtime manifest.
 
 ## Verification
 
-The layer project and a composed single-agent project retain the project
-launcher, every lieutenant forge root has the family launcher, direct
-composition and runtime upgrade agree on that split, and an old manifest using
-the project launcher is repaired without operator file copying.
+- `bb test`: layer unit, acceptance, dashboard and bounded-projection E2E gates.
+- `bb crap`: Babashka coverage and CRAP gate.
+- Runtime identity acceptance: exact committed source, shared files, product
+  entry point, digest and bridge policy.
+- Disposable regression fixtures: direct lieutenant composition, legacy
+  manifest migration, already-correct launcher preservation, and nested
+  single-agent launcher preservation.
 
 ## Operator acceptance
 
-After release, composition and restart of one disposable lieutenant forge
-proves the corrected launcher path without touching the active forge.
+- owner: operator | environment: physical operator workstation | checks: compose and restart one disposable lieutenant forge, then confirm root ./swarm invokes swarmforge.sh without touching the active forge | status: pending
