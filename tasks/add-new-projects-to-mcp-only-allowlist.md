@@ -84,6 +84,4 @@ bounded stage through MCP. Existing projects retain their helper state.
 
 ## Operator acceptance
 
-- owner: operator | environment: Forgelet app and one disposable new project |
-  checks: create/open the project, confirm it was added to the allowlist, and
-  run one stage through MCP without local helpers | status: pending
+- owner: operator | environment: Forgelet app and one disposable new project | checks: create/open the project, confirm its allowlist entry, and run one stage through MCP without local helpers | status: pending
