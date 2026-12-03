@@ -373,7 +373,7 @@
                                             root request idle-pane)]
             (is (empty? calls))
             (is (str/includes? out "continuation nudges blocked"))
-            (is (str/includes? out " is unknown "))
+            (is (str/includes? out " is heartbeat-stale "))
             (is (not (str/includes? out "nudging delivered request")))
             (is (= "blocked"
                    (get-in state [:stage-job-hold :state])))

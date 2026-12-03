@@ -367,15 +367,26 @@
 (defn stage-job-status-line [job]
   (let [id (:id job)
         elapsed (or (:elapsed_seconds job) 0)
-        progress (or (:progress job) "waiting for heartbeat")
-        prefix (case (:status job)
-                 "waiting-for-job" (str "Waiting for " id)
-                 "completed-unconsumed" (str "Completion ready for " id)
-                 "failed" (str "Failed " id)
-                 "timed-out" (str "Timed out " id)
-                 "cancelled" (str "Cancelled " id)
-                 "interrupted" (str "Interrupted " id)
-                 "Unknown " id)]
+        progress (or (:diagnostic job)
+                     (:progress job)
+                     "waiting for heartbeat")
+        status (let [value (:status job)]
+                 (cond
+                   (string? value) value
+                   (or (keyword? value) (symbol? value)) (name value)
+                   :else "unknown"))
+        prefix (or (get {"waiting-for-job" (str "Waiting for " id)
+                         "identity-unverified" (str "Verifying " id)
+                         "heartbeat-stale" (str "Stale heartbeat " id)
+                         "process-missing" (str "Process missing " id)
+                         "completed-unconsumed"
+                         (str "Completion ready for " id)
+                         "failed" (str "Failed " id)
+                         "timed-out" (str "Timed out " id)
+                         "cancelled" (str "Cancelled " id)
+                         "interrupted" (str "Interrupted " id)}
+                        status)
+                    (str "Unknown " id))]
     (str prefix " — " elapsed "s — " progress)))
 
 (defn last-n-lines [text n]

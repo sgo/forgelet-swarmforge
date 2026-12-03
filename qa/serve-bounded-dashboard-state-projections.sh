@@ -11,6 +11,7 @@ for scenario in \
   "Coalesce concurrent snapshot builds" \
   "Invalidate before returning a dashboard write" \
   "Refresh direct workspace changes within the bound" \
+  "Keep state live across active stage-job evidence" \
   "Fail closed when an authoritative refresh fails" \
   "Keep Family roots isolated" \
   "Bound the Saibill-scale projection"
@@ -35,6 +36,7 @@ bb -e '
        (var swarmforge.pack-ui-test/dashboard-cache-coalesces-concurrent-snapshot-builds)
        (var swarmforge.pack-ui-test/dashboard-cache-invalidates-successful-writes-before-return)
        (var swarmforge.pack-ui-test/dashboard-cache-expires-for-external-changes-and-isolates-roots)
+       (var swarmforge.pack-ui-test/dashboard-state-stays-live-for-partial-and-malformed-stage-jobs)
        (var swarmforge.pack-ui-test/dashboard-projection-age-cannot-outlive-its-source-snapshot)
        (var swarmforge.pack-ui-test/dashboard-cache-invalidates-one-family-without-crossing-roots)
        (var swarmforge.pack-ui-test/dashboard-automation-projection-enforces-fixed-collection-bounds)

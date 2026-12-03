@@ -1416,6 +1416,127 @@
       (finally
         (web/reset-dashboard-cache!)))))
 
+(deftest dashboard-state-stays-live-for-partial-and-malformed-stage-jobs
+  (let [root (doto (tmp-dir) (setup-pack! ["agent"]))
+        board (fs/path root ".swarmforge" "board" "tasks.tsv")
+        jobs-dir (fs/path root ".swarmforge" "stage-jobs")
+        job-id "stage-job-harden-live-dashboard"
+        malformed-id "stage-job-harden-malformed-dashboard"
+        pid (.pid (java.lang.ProcessHandle/current))
+        identity (@(requiring-resolve
+                    'stage-jobs/process-start-identity) pid)
+        now #(str (java.time.Instant/now))
+        write-job!
+        (fn [overrides]
+          (let [job (merge {:id job-id
+                            :status "running"
+                            :stage "harden"
+                            :card "harden-card"
+                            :card_name "harden-card"
+                            :card_id "harden-task"
+                            :requested_lane "harden"
+                            :role "agent"
+                            :created_at (now)
+                            :started_at (now)
+                            :heartbeat_at (now)
+                            :pid pid
+                            :process_start_identity identity
+                            :command_pid pid
+                            :command_start_identity identity
+                            :command_fingerprint "dashboard-command"
+                            :timeout_seconds 3600
+                            :progress "command 1/1 started"}
+                           overrides)]
+            (write-file (fs/path jobs-dir (str job-id ".log"))
+                        "[stage-job] command 1/1 started\n")
+            (write-file (fs/path jobs-dir (str job-id ".edn"))
+                        (str (pr-str job) "\n"))))]
+    (try
+      (web/reset-dashboard-cache!)
+      (is (= "Unknown stage-job-status-unknown — 3s — unknown state"
+             (web/stage-job-status-line
+              {:id "stage-job-status-unknown"
+               :status :unknown
+               :elapsed_seconds 3
+               :progress "unknown state"})))
+      (is (str/starts-with?
+           (web/stage-job-status-line
+            {:id "stage-job-status-malformed"
+             :status {:unexpected "value"}
+             :elapsed_seconds 1})
+           "Unknown stage-job-status-malformed"))
+      (write-file board
+                  "harden-card\tharden\t2026-12-03T00:00:00Z\t2026-12-03T00:00:00Z\tharden-task\t0\n")
+      (write-job! {})
+      (binding [web/*dashboard-cache-now-ms* 1000]
+        (let [response (direct-response root "GET" "/api/state" nil)
+              state (json/parse-string (:body response) true)]
+          (is (= 200 (:status response)) (:body response))
+          (is (= "harden" (get-in state [:tasks 0 :lane])))
+          (is (= "waiting-for-job"
+                 (get-in state [:stage_jobs 0 :status])))))
+
+      (write-job! {:process_start_identity "SENTINEL-PROCESS-IDENTITY"
+                   :command "SENTINEL-COMMAND"})
+      (binding [web/*dashboard-cache-now-ms* 1800]
+        (let [response (direct-response root "GET" "/api/state" nil)
+              state (json/parse-string (:body response) true)
+              job (get-in state [:stage_jobs 0])]
+          (is (= 200 (:status response)) (:body response))
+          (is (= "harden" (get-in state [:tasks 0 :lane])))
+          (is (= "identity-unverified" (:status job)))
+          (is (= "unverified" (:process_state job)))
+          (is (= "fresh" (:heartbeat_state job)))
+          (is (not (str/blank? (:diagnostic job))))
+          (is (not (str/includes? (:body response)
+                                  "SENTINEL-PROCESS-IDENTITY")))
+          (is (not (str/includes? (:body response) "SENTINEL-COMMAND")))
+          (is (not (str/includes? (:body response) "command 1/1 started\n")))))
+
+      (write-file (fs/path jobs-dir (str malformed-id ".edn")) "42\n")
+      (binding [web/*dashboard-cache-now-ms* 2600]
+        (let [response (direct-response root "GET" "/api/state" nil)
+              state (json/parse-string (:body response) true)]
+          (is (= 200 (:status response)) (:body response))
+          (is (= #{"identity-unverified" "unknown"}
+                 (set (map :status (:stage_jobs state)))))
+          (is (some #(= "unknown" (:status %)) (:stage_jobs state)))
+          (is (every? #(not (contains? % :process_start_identity))
+                      (:stage_jobs state)))))
+
+      (write-file (fs/path jobs-dir (str job-id ".exit.edn"))
+                  (pr-str {:job_id job-id
+                           :command_fingerprint "dashboard-command"
+                           :status "succeeded"
+                           :exit 0
+                           :finished_at (now)
+                           :evidence []
+                           :progress "command 1/1 completed"}))
+      (write-job! {:status "succeeded" :progress "command 1/1 completed"})
+      (write-file board
+                  "harden-card\tdocs\t2026-12-03T00:00:01Z\t2026-12-03T00:00:01Z\tharden-task\t0\n")
+      (binding [web/*dashboard-cache-now-ms* 3400]
+        (let [response (direct-response root "GET" "/api/state" nil)
+              state (json/parse-string (:body response) true)]
+          (is (= 200 (:status response)) (:body response))
+          (is (= "docs" (get-in state [:tasks 0 :lane])))
+          (is (some #(= "completed-unconsumed" (:status %))
+                    (:stage_jobs state)))))
+
+      (let [job (edn/read-string
+                 (slurp (str (fs/path jobs-dir (str job-id ".edn")))))]
+        (write-file (fs/path jobs-dir (str job-id ".edn"))
+                    (str (pr-str (assoc job :consumed_at (now))) "\n")))
+      (fs/delete (fs/path jobs-dir (str malformed-id ".edn")))
+      (binding [web/*dashboard-cache-now-ms* 4200]
+        (let [response (direct-response root "GET" "/api/state" nil)
+              state (json/parse-string (:body response) true)]
+          (is (= 200 (:status response)) (:body response))
+          (is (= "docs" (get-in state [:tasks 0 :lane])))
+          (is (empty? (:stage_jobs state)))))
+      (finally
+        (web/reset-dashboard-cache!)))))
+
 (deftest dashboard-cache-invalidates-one-family-without-crossing-roots
   ;; Given two warm Family roots and one changed project in the first Family
   ;; When the change succeeds through the dashboard

@@ -25,6 +25,15 @@ Feature: Serve bounded reusable dashboard state projections
     Then the old value may be reused only inside the 750 millisecond bound
     And the next read after the bound includes the external change
 
+  Scenario: Keep state live across active stage-job evidence
+    Given the authoritative board places a card in harden
+    And a stage job has incomplete process identity evidence
+    When the full dashboard state is projected after the freshness bound
+    Then the response remains successful
+    And the card still displays the harden lane
+    And the stage job has a bounded status and diagnostic
+    And malformed additional job evidence does not hide the board
+
   Scenario: Fail closed when an authoritative refresh fails
     Given a warm automation projection
     When authoritative files become malformed after expiry

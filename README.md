@@ -910,6 +910,17 @@ workspace paths and unrelated project state are excluded. Every collection has
 a fixed maximum plus `count` and `truncated`; project and card order follows the
 authoritative board order.
 
+Stage-job projections keep the board lane authoritative and attach job
+evidence independently. `waiting-for-job` means the PID start identity is
+verified and the heartbeat is fresh. `identity-unverified`, `heartbeat-stale`
+and `process-missing` are bounded blocked states with a sanitized `diagnostic`;
+`completed-unconsumed`, signed terminal outcomes and malformed-job `unknown`
+remain blocking for lifecycle reconciliation. The public projection includes
+only `process_state`, `heartbeat_state`, bounded status/progress/diagnostic and
+job identity fields. PID details, start strings, commands, environment and raw
+logs remain private. One malformed or partially observable job degrades only
+its row; it does not make the board, lane or full state unbuildable.
+
 Resolved approval rows carry their exact authoritative `resolution` as
 `approved`, `sent_back`, `automatic_spec_approval`, `auto_approved` or
 `superseded`, alongside the existing safe identity fields and the owning

@@ -17,6 +17,12 @@
 (def default-launch-grace-ms 10000)
 (def job-id-re #"stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139}")
 (def bounded-progress-chars 160)
+(def incomplete-statuses
+  #{"identity-unverified" "heartbeat-stale" "process-missing"})
+(def blocking-statuses
+  (into #{"waiting-for-job" "completed-unconsumed" "failed"
+          "timed-out" "cancelled" "interrupted" "unknown"}
+        incomplete-statuses))
 
 (defn now []
   (str (Instant/now)))
@@ -196,7 +202,9 @@
        (keep (fn [file]
                (let [id (str/replace (fs/file-name file) #"\.edn$" "")]
                  (if-let [job (read-edn-file file)]
-                   (assoc job :id id)
+                   (if (map? job)
+                     (assoc job :id id)
+                     {:id id :status "malformed"})
                    {:id id :status "malformed"}))))
        vec))
 
@@ -214,9 +222,30 @@
 (defn process-matches?
   [pid start-identity]
   (let [current (process-start-identity pid)]
-    (boolean (and (process-live? pid)
-                  (not (str/blank? start-identity))
+    (boolean (and (not (str/blank? start-identity))
+                  current
                   (= start-identity current)))))
+
+(defn process-observation [job]
+  (let [pid (:pid job)
+        expected (:process_start_identity job)
+        observed (process-start-identity pid)]
+    (cond
+      (str/blank? (str pid))
+      {:state "missing" :reason "process id is missing"}
+
+      observed
+      (if (str/blank? expected)
+        {:state "unverified" :reason "stored process identity is missing"}
+        (if (= expected observed)
+          {:state "verified"}
+          {:state "unverified" :reason "process identity does not match"}))
+
+      (process-live? pid)
+      {:state "unverified" :reason "process start identity is unavailable"}
+
+      :else
+      {:state "missing" :reason "process is not running"})))
 
 (defn instant-age-ms [value at]
   (try
@@ -241,6 +270,16 @@
         (> age (configured-milliseconds
                 "STAGE_JOB_HEARTBEAT_STALE_MS"
                 default-heartbeat-stale-ms)))))
+
+(defn heartbeat-state [job at]
+  (let [age (instant-age-ms (:heartbeat_at job) at)]
+    (cond
+      (nil? age) "missing"
+      (> age (configured-milliseconds
+              "STAGE_JOB_HEARTBEAT_STALE_MS"
+              default-heartbeat-stale-ms))
+      "stale"
+      :else "fresh")))
 
 (defn launch-stale? [job at]
   (let [age (instant-age-ms (:created_at job) at)]
@@ -297,17 +336,27 @@
 (defn view
   ([root id] (view root id (now)))
   ([root id at]
-   (let [job (load-job root id)
+   (let [loaded (load-job root id)
+         job (if (map? loaded) loaded {:id id :status "malformed"})
+         malformed? (or (not (map? loaded))
+                        (not (string? (:status job)))
+                        (not (string? (:stage job))))
          exit (load-exit root id)
-         live? (process-matches? (:pid job) (:process_start_identity job))
-         stale? (heartbeat-stale? job at)
+         process (process-observation job)
+         heartbeat (heartbeat-state job at)
+         live? (= "verified" (:state process))
          missing-log? (and (:command_pid job)
                            (not (fs/regular-file?
                                  (log-file root id))))
          exit-status (:status exit)
+         terminal-missing-evidence?
+         (and (contains? #{"succeeded" "failed" "timed-out"
+                           "cancelled" "interrupted"}
+                         (:status job))
+              (nil? exit))
          status
          (cond
-           (nil? job) "unknown"
+           malformed? "unknown"
            (:consumed_at job) "completed"
            (:retired_at job) "retired"
            (:reconcile_error job) "failed"
@@ -321,45 +370,62 @@
            (if (exit-valid? id job exit)
              exit-status
              "unknown")
+           terminal-missing-evidence? "unknown"
            (= "launching" (:status job))
-           (if (launch-stale? job at) "unknown" "waiting-for-job")
-           (not live?) "unknown"
-           stale? "unknown"
+           (if (launch-stale? job at) "process-missing" "waiting-for-job")
+           (= "missing" (:state process)) "process-missing"
+           (not= "fresh" heartbeat) "heartbeat-stale"
+           (not= "verified" (:state process)) "identity-unverified"
            :else "waiting-for-job")]
      {:id id
       :job job
       :exit exit
       :status status
       :live live?
-      :heartbeat_stale stale?
+      :heartbeat_state heartbeat
+      :heartbeat_stale (= "stale" heartbeat)
+      :process_state (:state process)
+      :diagnostic
+      (bounded-progress
+       (cond
+         malformed? "stage job evidence is malformed"
+         missing-log? "stage job log is missing"
+         terminal-missing-evidence? "terminal stage job evidence is missing"
+         (= "process-missing" status)
+         (or (:reason process) "stage job process is missing")
+         (= "heartbeat-stale" status)
+         (if (= "missing" heartbeat)
+           "stage job heartbeat is missing"
+           "stage job heartbeat is stale")
+         (= "identity-unverified" status) (:reason process)))
       :elapsed_seconds (elapsed-seconds (:created_at job) at)})))
 
 (defn blocking-view? [view]
-  (contains? #{"waiting-for-job" "completed-unconsumed" "failed"
-               "timed-out" "cancelled" "interrupted" "unknown"}
-             (:status view)))
+  (contains? blocking-statuses (:status view)))
 
 (defn public-view [view at]
   (let [job (:job view)]
-    (when job
-      {:id (:id view)
-       :status (:status view)
-       :stage (:stage job)
-       :card (:card job)
-       :card_name (:card_name job)
-       :card_id (:card_id job)
-       :requested_lane (:requested_lane job)
-       :role (:role job)
-       :created_at (:created_at job)
-       :started_at (:started_at job)
-       :finished_at (get-in view [:exit :finished_at])
-       :heartbeat_at (:heartbeat_at job)
-       :elapsed_seconds (elapsed-seconds (:created_at job) at)
-       :progress (bounded-progress (:progress job))
-       :timeout_seconds (:timeout_seconds job)
-       :exit (get-in view [:exit :exit])
-       :reason (bounded-progress (or (:reconcile_error job)
-                                     (get-in view [:exit :reason])))})))
+    {:id (:id view)
+     :status (:status view)
+     :process_state (:process_state view)
+     :heartbeat_state (:heartbeat_state view)
+     :diagnostic (:diagnostic view)
+     :stage (:stage job)
+     :card (:card job)
+     :card_name (:card_name job)
+     :card_id (:card_id job)
+     :requested_lane (:requested_lane job)
+     :role (:role job)
+     :created_at (:created_at job)
+     :started_at (:started_at job)
+     :finished_at (get-in view [:exit :finished_at])
+     :heartbeat_at (:heartbeat_at job)
+     :elapsed_seconds (elapsed-seconds (:created_at job) at)
+     :progress (bounded-progress (:progress job))
+     :timeout_seconds (:timeout_seconds job)
+     :exit (get-in view [:exit :exit])
+     :reason (bounded-progress (or (:reconcile_error job)
+                                   (get-in view [:exit :reason])))}))
 
 (defn blocking-views
   ([root] (blocking-views root (now)))

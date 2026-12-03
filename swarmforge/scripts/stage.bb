@@ -244,6 +244,12 @@
           "unknown"
           ["unknown" "STAGE_JOB_UNKNOWN"
            "stage job identity or state is unknown"]
+          ("identity-unverified" "heartbeat-stale")
+          ["unknown" "STAGE_JOB_UNKNOWN"
+           "stage job process evidence is incomplete or stale"]
+          "process-missing"
+          ["unknown" "STAGE_JOB_UNKNOWN"
+           "stage job process is missing"]
           "retired"
           ["retired" "STAGE_JOB_RETIRED"
            "stage job attempt was retired"]
@@ -1541,7 +1547,8 @@
                   (:inputs fingerprint))))
 
 (defn retry-ready? [view]
-  (and (contains? #{"failed" "timed-out" "cancelled" "interrupted" "unknown"}
+  (and (contains? #{"failed" "timed-out" "cancelled" "interrupted"
+                    "unknown" "process-missing"}
                   (:status view))
        (not (:live view))))
 
@@ -1571,7 +1578,7 @@
                             (stage-jobs/blocking-views root))]
     (when (:retry options)
       (when-not (and current-view (retry-ready? current-view))
-        (exit! 1 "Only a failed, timed-out, cancelled, interrupted or unknown stage job can be retried"))
+        (exit! 1 "Only a failed, timed-out, cancelled, interrupted, unknown or missing-process stage job can be retried"))
       (let [state (retire-current-job! root config state)]
         (check! root config state name (dissoc options :retry))))
     (if current-view
@@ -1597,6 +1604,19 @@
         (exit! 2
                (str "stage job " current-job-id " is " (:status current-view)
                     "; inspect it and retry explicitly with: stage retry "
+                    current-job-id))
+
+        ("identity-unverified" "heartbeat-stale")
+        (exit! 2
+               (str "stage job " current-job-id " is " (:status current-view)
+                    "; " (or (:diagnostic current-view)
+                             "inspect the job evidence")
+                    ". Do not retry while its process may still be active."))
+
+        "process-missing"
+        (exit! 2
+               (str "stage job " current-job-id " has no running process; "
+                    "inspect it and retry explicitly with: stage retry "
                     current-job-id))
 
         (println (str "stage job " current-job-id " is "
@@ -2236,6 +2256,7 @@
         (println (json/generate-string value))
         (doseq [key [:id :status :stage :card :requested_lane :role
                      :elapsed_seconds :heartbeat_at :progress
+                     :process_state :heartbeat_state :diagnostic
                      :timeout_seconds :exit :reason]]
           (when (contains? value key)
             (println (str (name key) "=" (get value key)))))))))

@@ -240,6 +240,35 @@
       :evidence []})
     job))
 
+(defn active-job!
+  [root id overrides]
+  (let [pid (.pid (java.lang.ProcessHandle/current))
+        identity (stage-jobs/process-start-identity pid)
+        now (stage-jobs/now)
+        job (merge {:id id
+                    :status "running"
+                    :stage "harden"
+                    :card "harden-card"
+                    :card_name "harden-card"
+                    :card_id "harden-task"
+                    :requested_lane "harden"
+                    :role "agent"
+                    :created_at now
+                    :started_at now
+                    :heartbeat_at now
+                    :pid pid
+                    :process_start_identity identity
+                    :command_pid pid
+                    :command_start_identity identity
+                    :command_fingerprint "matrix-command"
+                    :timeout_seconds 3600
+                    :progress "command 1/1 started"}
+                   overrides)]
+    (write-file (stage-jobs/log-file root id)
+                "[stage-job] command 1/1 started\n")
+    (stage-jobs/atomic-write-edn! (stage-jobs/job-file root id) job)
+    job))
+
 (defn handshake-event! [job event]
   {:event event
    :job_id (:id job)
@@ -1082,7 +1111,7 @@
             future-time (str (.plusSeconds (java.time.Instant/now) 40))]
         (is (= "waiting-for-job"
                (:status (stage-jobs/view root id))))
-        (is (= "unknown"
+        (is (= "heartbeat-stale"
                (:status (stage-jobs/view root id future-time))))
         (fs/delete (stage-jobs/log-file root id))
         (is (= "unknown" (:status (stage-jobs/view root id))))
@@ -1216,7 +1245,8 @@
         (let [snapshot (-> (run-pack-web-test root "--test-state" (str root))
                            :out
                            (json/parse-string true))]
-          (is (= "unknown" (get-in snapshot [:stage_jobs 0 :status])))
+          (is (= "heartbeat-stale"
+                 (get-in snapshot [:stage_jobs 0 :status])))
           (is (false? (:idle snapshot)))
           (is (false?
                (:idle ((requiring-resolve
@@ -1224,6 +1254,85 @@
                        forge)))))
         (finally
           (delete-tree-best-effort forge))))))
+
+(deftest stage-job-projection-is-total-over-process-and-heartbeat-evidence
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-stage-matrix."})
+        pid (.pid (java.lang.ProcessHandle/current))
+        identity (stage-jobs/process-start-identity pid)
+        stale-at (str (.minusSeconds (java.time.Instant/now) 60))
+        at (stage-jobs/now)
+        cases
+        [["verified" {:pid pid :process_start_identity identity}
+          "waiting-for-job" "verified" "fresh"]
+         ["unverified" {:pid pid :process_start_identity "not-this-process"}
+          "identity-unverified" "unverified" "fresh"]
+         ["stale" {:pid pid :process_start_identity identity
+                   :heartbeat_at stale-at}
+          "heartbeat-stale" "verified" "stale"]
+         ["missing-process" {:pid 999999999
+                             :process_start_identity "missing-process"}
+          "process-missing" "missing" "fresh"]
+         ["missing-heartbeat" {:pid pid :process_start_identity identity
+                               :heartbeat_at nil}
+          "heartbeat-stale" "verified" "missing"]]]
+    (try
+      (doseq [[name overrides expected-status expected-process expected-heartbeat]
+              cases]
+        (let [id (str "stage-job-harden-" name)
+              _ (active-job! root id overrides)
+              view (stage-jobs/view root id at)
+              public (stage-jobs/public-view view at)]
+          (is (= expected-status (:status view)) name)
+          (is (= expected-process (:process_state view)) name)
+          (is (= expected-heartbeat (:heartbeat_state view)) name)
+          (is (stage-jobs/blocking-view? view) name)
+          (is (= id (:id public)))
+          (is (not (contains? public :pid)))
+          (is (not (contains? public :process_start_identity)))
+          (is (not (contains? public :command)))
+          (when (= "identity-unverified" expected-status)
+            (is (not (str/blank? (:diagnostic public)))))))
+
+      ;; The projection is total over every process-identity/heartbeat
+      ;; combination, including combinations that are not safe to act on yet.
+      (doseq [[pid-mode identity-mode heartbeat-mode]
+              (for [pid-mode [:current :missing]
+                    identity-mode [:current :wrong :missing]
+                    heartbeat-mode [:fresh :stale :missing]]
+                [pid-mode identity-mode heartbeat-mode])]
+        (let [id (str "stage-job-harden-matrix-"
+                      (name pid-mode) "-" (name identity-mode) "-"
+                      (name heartbeat-mode))
+              _ (active-job!
+                 root id
+                 {:pid (if (= :current pid-mode) pid 999999999)
+                  :process_start_identity
+                  (case identity-mode
+                    :current identity
+                    :wrong "not-this-process"
+                    :missing nil)
+                  :heartbeat_at
+                  (case heartbeat-mode
+                    :fresh (stage-jobs/now)
+                    :stale stale-at
+                    :missing nil)})
+              view (stage-jobs/view root id at)
+              public (stage-jobs/public-view view at)]
+          (is (contains? stage-jobs/blocking-statuses (:status view)))
+          (is (map? public))
+          (is (string? (:status public)))
+          (is (not (contains? public :pid)))))
+
+      (write-file (stage-jobs/job-file root "stage-job-harden-malformed")
+                  "42\n")
+      (let [view (stage-jobs/view root "stage-job-harden-malformed" at)
+            public (stage-jobs/public-view view at)]
+        (is (= "unknown" (:status view)))
+        (is (stage-jobs/blocking-view? view))
+        (is (= "unknown" (:status public)))
+        (is (str/includes? (:diagnostic public) "malformed")))
+      (finally
+        (delete-tree-best-effort root)))))
 
 (deftest pending-environment-bound-operator-acceptance-completes-and-persists
   (let [root (operator-acceptance-fixture

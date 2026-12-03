@@ -500,7 +500,9 @@
       (parkable-stage-view? view)
       (park-request-awaiting-stage! root request state view now)
 
-      (= "unknown" status)
+      (contains? #{"unknown" "identity-unverified" "heartbeat-stale"
+                   "process-missing"}
+                 status)
       (unpark-request! root request state "blocked-stage" now)
 
       (and (= "parked-awaiting-stage" lifecycle)
