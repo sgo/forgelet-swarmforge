@@ -123,23 +123,28 @@ bb -e '
   (hex (.digest (MessageDigest/getInstance "SHA-256")
                 (fs/read-all-bytes path))))
 
+(defn digest-files [files]
+  (let [text (str/join "\n" (map (fn [[path hash]]
+                                   (str path "\t" hash))
+                                 files))]
+    (str "sha256:" (hex (.digest
+                         (MessageDigest/getInstance "SHA-256")
+                         (.getBytes text
+                                    java.nio.charset.StandardCharsets/UTF_8))))))
+
 (let [[commit target source manifest-path] *command-line-args*
       manifest (edn/read-string (slurp manifest-path))
       layer-files (:files manifest)
       entrypoint-files (:entrypoint_files manifest)
-      files (vec (concat layer-files entrypoint-files))
-      digest-text (str/join "\n" (map (fn [[path hash]]
-                                       (str path "\t" hash))
-                                     files))
-      digest (str "sha256:" (hex (.digest
-                                  (MessageDigest/getInstance "SHA-256")
-                                  (.getBytes digest-text
-                                             java.nio.charset.StandardCharsets/UTF_8))))
+      digest (digest-files layer-files)
+      entrypoint-digest (digest-files entrypoint-files)
       policy (:bridge_policy manifest)]
   (when-not (= commit (:source_commit manifest))
     (throw (ex-info "manifest source commit does not match" {})))
   (when-not (= digest (:digest manifest))
     (throw (ex-info "manifest digest does not match its file list" {})))
+  (when-not (= entrypoint-digest (:entrypoint_digest manifest))
+    (throw (ex-info "manifest entrypoint digest does not match its file list" {})))
   (when-not (= "preserve-installed-bridge-v1" (:id policy))
     (throw (ex-info "bridge policy evidence is missing" {})))
   (when-not (:skip_build_and_install policy)
@@ -169,6 +174,7 @@ bb -e '
                                "swarmforge/scripts/swarmforge.sh")
         (throw (ex-info "forge root entrypoint does not invoke swarmforge.sh" {})))))
   (println (str "runtime identity digest: " (:digest manifest)))
+  (println (str "entrypoint digest: " (:entrypoint_digest manifest)))
   (println (str "shared runtime files verified: " (count layer-files)))
   (println (str "product entrypoints verified: " (count entrypoint-files))))
 ' "$source_commit" "$target" "$source_repo" "$manifest"

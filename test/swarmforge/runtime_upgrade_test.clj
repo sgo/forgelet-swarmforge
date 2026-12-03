@@ -67,7 +67,8 @@
     (let [files (conj (vec (:files manifest))
                       ["swarm" recorded-swarm-hash])
           legacy (-> manifest
-                     (dissoc :entrypoint_owner :entrypoint_files)
+                     (dissoc :entrypoint_owner :entrypoint_files
+                             :entrypoint_digest)
                      (assoc :files files
                             :digest (file-digest files)))]
       (write-file manifest-file (pr-str legacy))
@@ -207,6 +208,22 @@
             "printf '%s\\n' 'upgraded: refresh project template'\n"))
       (fs/set-posix-file-permissions upgrader "rwxr-xr-x"))
     source))
+
+(defn pre-entrypoint-helper! []
+  (let [dir (tmp-dir)
+        bb-file (fs/path dir "forge_runtime_upgrade.bb")
+        sh-file (fs/path dir "forge_runtime_upgrade.sh")]
+    (write-file
+     bb-file
+     (:out (run {:dir repo-root} "git" "show"
+                "42ea5c9:swarmforge/scripts/forge_runtime_upgrade.bb")))
+    (write-file
+     sh-file
+     (:out (run {:dir repo-root} "git" "show"
+                "42ea5c9:swarmforge/scripts/forge_runtime_upgrade.sh")))
+    (fs/set-posix-file-permissions bb-file "rwxr-xr-x")
+    (fs/set-posix-file-permissions sh-file "rwxr-xr-x")
+    sh-file))
 
 (def wrapper
   (str "#!/bin/sh\n"
@@ -377,6 +394,9 @@
         (is (= "project-manager" (:product manifest)))
         (is (= "forge-root" (:entrypoint_owner manifest)))
         (is (str/starts-with? (:digest manifest) "sha256:"))
+        (is (= (file-digest (:files manifest)) (:digest manifest)))
+        (is (= (file-digest (:entrypoint_files manifest))
+               (:entrypoint_digest manifest)))
         (is (not-any? #(= "swarm" (first %)) (:files manifest)))
         (is (= ["swarm"] (mapv first (:entrypoint_files manifest))))
         (is (some #(= "swarmforge/scripts/forge_runtime_upgrade.bb" (first %))
@@ -455,6 +475,139 @@
       (is (= family-launcher (slurp (str (fs/path forge "swarm")))))
       (is (= (sha256-text family-launcher)
              (second (first (:entrypoint_files manifest))))))))
+
+(deftest pre-entrypoint-helper-can-read-and-upgrade-a-newer-runtime
+  (let [{:keys [source forge] :as fixture} (forge-fixture!)
+        old-helper (pre-entrypoint-helper!)
+        bridge-before (bridge-fixture-bytes forge)
+        root-launcher (slurp (str (fs/path forge "swarm")))
+        configuration "window coder codex master\n"]
+    (write-file (fs/path forge "swarmforge/swarmforge.conf") configuration)
+    (write-file (fs/path forge ".swarmforge/open-projects") "")
+    (write-legacy-root-manifest!
+     forge (sha256-file (fs/path forge "swarm")))
+    (write-file (fs/path source "swarmforge/scripts/runtime-marker") "v2\n")
+
+    (let [status
+          (run {:dir forge :ok? false
+                :env {"SWARMFORGE_SOURCE_COMMIT" source-commit
+                      "FAKE_RUNTIME_CONTENT" "v2"}}
+               (str old-helper) "status" "--forge" (str forge)
+               "--source-layer" (str source)
+               "--source-commit" source-commit)
+          body (parse-json status)]
+      (is (zero? (:exit status)) (str (:err status) (:out status)))
+      (is (= "behind" (:status body)))
+      (is (some #(= "swarmforge/scripts/runtime-marker" (:path %))
+                (get-in body [:changes :items]))
+          (str body)))
+
+    (let [applied
+          (run {:dir forge :ok? false
+                :env {"SWARMFORGE_SOURCE_COMMIT" source-commit
+                      "FAKE_RUNTIME_CONTENT" "v2"}}
+               (str old-helper) "apply" "--forge" (str forge)
+               "--source-layer" (str source)
+               "--source-commit" source-commit)
+          body (parse-json applied)]
+      (is (zero? (:exit applied)) (str (:err applied) (:out applied)))
+      (is (= "current" (:status body)) (str body)))
+
+    (let [status (status! fixture {"FAKE_RUNTIME_CONTENT" "v2"})
+          body (parse-json status)]
+      (is (zero? (:exit status)) (str (:err status) (:out status)))
+      (is (= "current" (:status body)) (str body)))
+
+    (is (= root-launcher (slurp (str (fs/path forge "swarm")))))
+    (is (= configuration
+           (slurp (str (fs/path forge "swarmforge/swarmforge.conf")))))
+    (is (= bridge-before (bridge-fixture-bytes forge)))
+    (is (= "" (slurp (str (fs/path forge ".swarmforge/open-projects")))))))
+
+(deftest canonical-source-helper-upgrades-a-pre-entrypoint-runtime
+  (let [{:keys [source forge] :as fixture} (forge-fixture!)
+        canonical (str (fs/path source "swarmforge/scripts/forge_runtime_upgrade.sh"))
+        bridge-before (bridge-fixture-bytes forge)
+        root-launcher (slurp (str (fs/path forge "swarm")))
+        configuration "window coder codex master\n"]
+    (write-file (fs/path forge "swarmforge/swarmforge.conf") configuration)
+    (write-file (fs/path forge ".swarmforge/open-projects") "")
+    (write-legacy-root-manifest!
+     forge (sha256-file (fs/path forge "swarm")))
+    (write-file (fs/path source "swarmforge/scripts/runtime-marker") "v2\n")
+
+    (let [status
+          (run {:dir forge :ok? false
+                :env {"SWARMFORGE_SOURCE_COMMIT" source-commit
+                      "FAKE_RUNTIME_CONTENT" "v2"}}
+               canonical "status" "--forge" (str forge)
+               "--source-layer" (str source)
+               "--source-commit" source-commit)]
+      (is (zero? (:exit status)) (str (:err status) (:out status)))
+      (is (= "behind" (:status (parse-json status)))))
+
+    (let [applied
+          (run {:dir forge :ok? false
+                :env {"SWARMFORGE_SOURCE_COMMIT" source-commit
+                      "FAKE_RUNTIME_CONTENT" "v2"}}
+               canonical "apply" "--forge" (str forge)
+               "--source-layer" (str source)
+               "--source-commit" source-commit)
+          body (parse-json applied)
+          manifest (edn/read-string
+                    (slurp (str (fs/path forge
+                                         ".swarmforge/runtime-manifest.edn"))))]
+      (is (zero? (:exit applied)) (str (:err applied) (:out applied)))
+      (is (= "current" (:status body)) (str body))
+      (is (= "forge-root" (:entrypoint_owner manifest)))
+      (is (= ["swarm"] (mapv first (:entrypoint_files manifest))))
+      (is (str/starts-with? (:entrypoint_digest manifest) "sha256:")))
+
+    (is (= root-launcher (slurp (str (fs/path forge "swarm")))))
+    (is (= configuration
+           (slurp (str (fs/path forge "swarmforge/swarmforge.conf")))))
+    (is (= bridge-before (bridge-fixture-bytes forge)))
+    (is (= "current"
+           (:status (parse-json (status! fixture
+                                         {"FAKE_RUNTIME_CONTENT" "v2"})))))))
+
+(deftest split-manifest-integrity-failures-remain-bounded
+  (let [{:keys [forge] :as fixture} (forge-fixture!)
+        manifest-file (fs/path forge ".swarmforge/runtime-manifest.edn")
+        manifest (edn/read-string (slurp (str manifest-file)))
+        entrypoint (first (:entrypoint_files manifest))
+        assert-unknown
+        (fn [value reason]
+          (write-file manifest-file (pr-str value))
+          (let [result (status! fixture {})
+                body (parse-json result)]
+            (is (not (zero? (:exit result))) (str body))
+            (is (= "unknown" (:status body)) (str body))
+            (is (str/includes? (:reason body) reason) (str body))))]
+    (try
+      (assert-unknown (assoc manifest :digest (str "sha256:" (apply str (repeat 64 "0"))))
+                      "digest")
+      (assert-unknown
+       (assoc manifest :entrypoint_digest
+              (str "sha256:" (apply str (repeat 64 "0"))))
+       "entrypoint digest")
+      (assert-unknown (assoc manifest :entrypoint_owner "layer") "entrypoint owner")
+      (assert-unknown
+       (assoc manifest :entrypoint_files [["not-swarm" (second entrypoint)]])
+       "entrypoint file list")
+      (assert-unknown
+       (assoc manifest :entrypoint_files
+              [["swarm" (apply str (repeat 64 "0"))]])
+       "entrypoint digest does not match")
+      (assert-unknown (assoc manifest :unexpected "ignored") "unsupported fields")
+      (assert-unknown
+       (assoc manifest :source_commit "not-a-commit")
+       "source commit")
+      (assert-unknown
+       (assoc-in manifest [:bridge_policy :id] "arbitrary-policy")
+       "bridge policy")
+      (finally
+        (write-file manifest-file (pr-str manifest))))))
 
 (deftest runtime-status-reports-unavailable-source
   (let [{:keys [source] :as fixture} (forge-fixture!)]

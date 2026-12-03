@@ -22,6 +22,10 @@
                 "project-manager" "lieutenant"})
 (def forge-root-products #{"project-manager" "lieutenant"})
 (def root-entrypoint "swarm")
+(def manifest-fields
+  #{:version :product :source_commit :digest :files :excludes
+    :entrypoint_owner :entrypoint_files :entrypoint_digest
+    :bridge_policy})
 (def source-commit-re #"[0-9a-f]{40}")
 (def digest-re #"sha256:[0-9a-f]{64}")
 (def file-hash-re #"[0-9a-f]{64}")
@@ -197,6 +201,23 @@
 (defn manifest-files [manifest]
   (vec (concat (:files manifest) (:entrypoint_files manifest))))
 
+(defn normalized-manifest-files [manifest]
+  (let [shared (remove #(= root-entrypoint (first %)) (:files manifest))
+        entrypoint (or (:entrypoint_files manifest)
+                       (filter #(= root-entrypoint (first %))
+                               (:files manifest)))]
+    (->> (concat shared entrypoint)
+         (sort-by first)
+         vec)))
+
+(defn runtime-digest [manifest]
+  (str "sha256:" (digest-files (normalized-manifest-files manifest))))
+
+(defn public-identity [manifest]
+  (-> (select-keys manifest
+                   [:source_commit :product :entrypoint_owner])
+      (assoc :digest (runtime-digest manifest))))
+
 (def manifest-excludes
   ["projects"
    "packs"
@@ -210,14 +231,15 @@
   (let [root (fs/absolutize root)
         files (composition-files root source)
         entrypoint (entrypoint-files root source product)
-        all-files (vec (concat files entrypoint))
         manifest (cond-> {:version manifest-version
                           :product product
                           :source_commit source-commit
-                          :digest (str "sha256:" (digest-files all-files))
+                          :digest (str "sha256:" (digest-files files))
                           :files files
                           :entrypoint_owner (entrypoint-owner product)
                           :entrypoint_files entrypoint
+                          :entrypoint_digest
+                          (str "sha256:" (digest-files entrypoint))
                           :excludes manifest-excludes}
                    bridge-policy (assoc :bridge_policy bridge-policy))
         file (fs/path root ".swarmforge" "runtime-manifest.edn")]
@@ -257,6 +279,8 @@
 (defn manifest-problem [manifest]
   (cond
     (not (map? manifest)) "installed manifest is malformed"
+    (not (every? manifest-fields (keys manifest)))
+    "installed manifest has unsupported fields"
     (not= manifest-version (:version manifest)) "installed manifest version is unsupported"
     (not (products (:product manifest))) "installed manifest product is invalid"
     (not (re-matches source-commit-re (str (:source_commit manifest))))
@@ -264,10 +288,37 @@
     (not (re-matches digest-re (str (:digest manifest))))
     "installed manifest digest is invalid"
     (file-list-problem (:files manifest))
+    (file-list-problem (:files manifest))
     (entrypoint-list-problem manifest)
-    (not= (:digest manifest)
-          (str "sha256:" (digest-files (manifest-files manifest))))
+    (entrypoint-list-problem manifest)
+    (and (not (contains? manifest :entrypoint_files))
+         (not-any? #(= root-entrypoint (first %)) (:files manifest)))
+    "installed manifest root entrypoint is missing"
+    (and (contains? manifest :entrypoint_digest)
+         (not (contains? manifest :entrypoint_files)))
+    "installed manifest entrypoint digest is malformed"
+    (and (contains? manifest :entrypoint_digest)
+         (not (re-matches digest-re (str (:entrypoint_digest manifest)))))
+    "installed manifest entrypoint digest is invalid"
+    (and (contains? manifest :entrypoint_digest)
+         (not= (:entrypoint_digest manifest)
+               (str "sha256:" (digest-files (:entrypoint_files manifest)))))
+    "installed manifest entrypoint digest does not match its file list"
+    (and (contains? manifest :entrypoint_digest)
+         (not= (:digest manifest)
+               (str "sha256:" (digest-files (:files manifest)))))
     "installed manifest digest does not match its file list"
+    (and (not (contains? manifest :entrypoint_digest))
+         (not= (:digest manifest)
+               (str "sha256:"
+                    (digest-files
+                     (if (contains? manifest :entrypoint_files)
+                       (manifest-files manifest)
+                       (:files manifest))))))
+    "installed manifest digest does not match its file list"
+    (and (contains? manifest :entrypoint_files)
+         (some #(= root-entrypoint (first %)) (:files manifest)))
+    "installed manifest duplicates its entrypoint as a shared file"
     (and (contains? manifest :bridge_policy)
          (bridge-policy-problem (:bridge_policy manifest)))
     (bridge-policy-problem (:bridge_policy manifest))
@@ -486,8 +537,8 @@
          :errors (vec (take max-blockers (:errors checked)))}))))
 
 (defn change-list [installed available]
-  (let [left (into {} (manifest-files installed))
-        right (into {} (manifest-files available))
+  (let [left (into {} (normalized-manifest-files installed))
+        right (into {} (normalized-manifest-files available))
         paths (sort (into (set (keys left)) (set (keys right))))
         changes (keep (fn [path]
                         (let [a (get left path)
@@ -525,9 +576,7 @@
         (if-not commit
           {:status "unavailable"
            :reason "published source commit is unavailable"
-           :installed (select-keys installed
-                                   [:digest :source_commit :product
-                                    :entrypoint_owner])
+           :installed (public-identity installed)
            :available nil
            :idle (:idle idle)
            :open_count (:open_count idle)
@@ -545,18 +594,15 @@
                            (or (false? (:checked upgrades))
                                (seq (:errors upgrades)))
                            "unavailable"
-                           (= (:digest installed) (:digest available))
+                           (= (runtime-digest installed)
+                              (runtime-digest available))
                            "current"
                            :else "behind")]
               {:status status
                :reason (when (= status "unavailable")
                          "project template upgrade check is unavailable")
-               :installed (select-keys installed
-                                       [:digest :source_commit :product
-                                        :entrypoint_owner])
-               :available (select-keys available
-                                       [:digest :source_commit :product
-                                        :entrypoint_owner])
+               :installed (public-identity installed)
+               :available (public-identity available)
                :idle (:idle idle)
                :open_count (:open_count idle)
                :blockers (:blockers idle)
@@ -568,9 +614,7 @@
             (catch Exception _
               {:status "unavailable"
                :reason "published composition could not be checked"
-               :installed (select-keys installed
-                                       [:digest :source_commit :product
-                                        :entrypoint_owner])
+               :installed (public-identity installed)
                :available nil
                :idle (:idle idle)
                :open_count (:open_count idle)
@@ -705,7 +749,7 @@
       (write-manifest! forge source (:product (:installed before)) commit
                        (public-bridge-policy))
       (let [after (read-manifest forge)
-            digest (get-in after [:manifest :digest])]
+            digest (some-> after :manifest runtime-digest)]
         (when-not (= digest (get-in before [:available :digest]))
           (throw (ex-info "Composed digest did not match the checked target"
                           {:kind :compose-digest-mismatch})))))
@@ -725,7 +769,7 @@
 
     (reset! phase :verify)
     (let [installed (read-manifest forge)
-          digest (get-in installed [:manifest :digest])
+          digest (some-> installed :manifest runtime-digest)
           expected (get-in before [:available :digest])]
       (when-not (= digest expected)
         (throw (ex-info "Installed digest did not match the checked target"

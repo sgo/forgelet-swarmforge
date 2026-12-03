@@ -34,9 +34,11 @@ source and fails before writing a runtime claim if any content differs.
 
 The root entry point is recorded separately as `entrypoint_files` with an
 `entrypoint_owner` of `forge-root` or `pack`. It contributes to the runtime
-digest but is not a layer-shared file. Forge roots are checked against the
-dedicated forge-root launcher template; pack composition keeps the pack
-launcher.
+identity but is not a layer-shared file. The shared `files` list is sealed by
+`digest`; `entrypoint_files` is sealed separately by `entrypoint_digest`. Forge
+roots are checked against the dedicated forge-root launcher template; pack
+composition keeps the pack launcher. The current helper validates both digests
+and rejects unknown manifest fields, unsafe paths and malformed ownership.
 
 `SWARMFORGE_SKIP_BRIDGE=1` omits bridge build and installation while preserving
 an adapter already installed by the bridge.
@@ -51,6 +53,13 @@ upgrades, reopens the original projects and verifies health.
 Legacy manifests that still list the layer project's `agent-runner.bb` launcher
 as root `swarm` remain readable. They classify as behind and migrate on apply,
 either repairing the root launcher or preserving one that is already correct.
+Status also normalizes the earlier all-files digest and the first
+entrypoint-aware digest into the same runtime identity as the split format.
+
+The Host runs runtime status and apply through the configured canonical helper
+in the published source layer. It does not delegate to a stale helper installed
+inside the target forge, so a manifest-format change cannot strand an otherwise
+supported target.
 
 Runtime upgrades use the explicit `bridge_policy` reported in status and
 operation records. The current `preserve-installed-bridge-v1` policy skips

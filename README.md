@@ -180,6 +180,14 @@ project trees, packs, `swarmforge/swarmforge.conf`,
 `local-lieutenant.prompt`, forge-owned skills and untracked local files are
 outside the digest.
 
+The manifest's `digest` covers the shared `files` list, while
+`entrypoint_digest` separately covers `entrypoint_files`. This keeps the v1
+digest readable by supported older helpers while the current helper validates
+both digests and every ownership/file/hash field strictly. Status normalizes
+pre-entrypoint, first entrypoint-aware and split-digest manifests before
+comparing them, so a format transition reports `behind` rather than an
+unreadable status.
+
 One command reports and applies the contract for a managed forge:
 
 ```sh
@@ -202,6 +210,12 @@ A manifest written before the entrypoint split is still readable. If it records
 the layer project's `agent-runner.bb` launcher as root `swarm`, status reports
 the forge behind and apply repairs the forge-root launcher or preserves an
 already-correct one while writing the current product-owned manifest.
+
+The Host invokes the configured published source-layer
+`forge_runtime_upgrade.sh`, not the helper inside the target forge. That
+canonical-helper boundary lets an old target whose installed helper predates a
+manifest change report availability and reach `current` without an operator
+copying files.
 
 Forge-root upgrades use one bridge policy for both that check and apply:
 bridge build and installation are skipped, the installed adapter is preserved,
