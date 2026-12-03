@@ -303,13 +303,26 @@ Closing the project stops both the relay and the `swarmforge-agent` session;
 `agent-runner.bb --stop-agent` stops only the agent, leaving the phone relay
 running.
 
-MCP-only stage execution is a dark, explicitly allow-listed migration. List
-exact project names in `<forge>/swarmforge/mcp-only-projects.conf` (or name a
-different file with `SWARMFORGE_MCP_ONLY_ALLOWLIST`). An allow-listed fresh or
-upgraded project omits only its local `stage.sh` and `stage.bb`; `stages.edn`,
-project scripts and stage history remain project-owned. The allowlist also
-keeps those helpers absent when a project runtime is refreshed or reopened.
-Without that file every existing project keeps its current local helper.
+MCP-only stage execution is the default for fresh single-agent projects. The
+forge's `swarmforge/mcp-only-projects.conf` is the persistent marker:
+`get-agent-project` validates the new slug, adds it once with an atomic update
+that preserves comments and existing order, and then omits local `stage.sh` and
+`stage.bb`. If creation fails after that update, the previous allowlist content
+is restored. `stages.edn`, project scripts, task notes and stage history remain
+project-owned. The allowlist also keeps both helpers absent when a project
+runtime is refreshed or reopened.
+
+An absolute alternate allowlist may be selected with
+`SWARMFORGE_MCP_ONLY_ALLOWLIST`. Relative paths, symlinked files or parents, and
+non-regular files fail before a project is created.
+
+Existing projects are not migrated automatically. Those outside the allowlist
+keep their local helpers and behavior until an explicit
+`upgrade-agent-project.bb --mcp-only` migration or an allowlist-driven upgrade.
+
+Fresh and explicitly migrated MCP-only projects receive MCP-first `AGENTS.md`
+and `STAGES.md` guidance naming `stage_job_launch`; running a stage still
+requires a valid project stage grant.
 
 The project pre-commit hook now asks a shared stage helper for
 `approval-status`. It uses the local helper for legacy projects, then

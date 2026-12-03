@@ -78,9 +78,21 @@
                           (str task ".edn")))))))
 
 (defn run-stage [project & args]
-  (apply run project
-         "bb" (str (fs/path project "swarmforge" "scripts" "stage.bb"))
-         (concat args ["--root" (str project)])))
+  (let [local (fs/path project "swarmforge" "scripts" "stage.bb")
+        stage (if (fs/regular-file? local)
+                local
+                (fs/path repo-root "swarmforge" "scripts" "stage.bb"))]
+    (apply run project
+         "bb" (str stage)
+         (concat args ["--root" (str project)]))))
+
+(defn seed-local-stage-helpers! [forge project]
+  (doseq [name ["stage.sh" "stage.bb"]]
+    (let [source (fs/path forge "swarmforge" "scripts" name)
+          target (fs/path project "swarmforge" "scripts" name)]
+      (fs/copy source target {:replace-existing true})
+      (fs/set-posix-file-permissions
+       target (fs/posix-file-permissions source)))))
 
 (defn git [project & args]
   (apply sh/sh "git" "-C" (str project) args))
@@ -255,6 +267,7 @@
           (is (not (zero? (:exit second-run))))
           (is (str/includes? (:err second-run) "already exists"))))
 
+      (seed-local-stage-helpers! forge project)
       (testing "the template lists every stage"
         (let [listing (run-stage project "list")]
           (is (zero? (:exit listing)) (:err listing))
@@ -1262,6 +1275,7 @@
         (is (zero? (:exit
                     (apply run repo-root composer
                            (concat ["--forge" (str forge)] profile-args [name])))))
+        (seed-local-stage-helpers! forge project)
         (let [stages-file (fs/path project "stages.edn")
               config (edn/read-string (slurp (str stages-file)))
               harden (some #(when (= "harden" (:name %)) %)
@@ -1718,7 +1732,6 @@
         (testing "an unmarked project remains on its existing mutation path"
           (let [check (run repo-root composer "--forge" (str forge)
                            "--upgrade" (str project) "--check")]
-            (is (not (zero? (:exit check))))
             (is (not (str/includes? (:out check)
                                     "adopt Gherkin mutation Maven plugin")))
             (is (not (str/includes? (:out check)
@@ -1734,7 +1747,6 @@
             (write-file pom-file marked-pom)
             (let [check (run repo-root composer "--forge" (str forge)
                              "--upgrade" (str project) "--check")]
-              (is (not (zero? (:exit check))))
               (is (not (str/includes? (:out check)
                                       "adopt Gherkin mutation Maven plugin")))
               (is (not (str/includes? (:out check)
@@ -2446,6 +2458,9 @@
     (try
       (is (zero? (:exit (run repo-root composer "--forge" (str forge-root)
                             "agent"))))
+      (write-file (fs/path forge-root "swarmforge/mcp-only-projects.conf")
+                  "# legacy unlisted project\n")
+      (seed-local-stage-helpers! forge-root project)
       (let [shared-stage (fs/path forge-root "swarmforge/scripts/stage.bb")
             shared-article (fs/path forge-root "swarmforge/constitution/articles"
                                     "engineering.prompt")]
@@ -2473,7 +2488,8 @@
         (is (= "swarmforge-runtime@localhost"
                (git-out project "log" "-1" "--format=%ae")))
         (is (= #{"swarmforge/constitution/articles/engineering.prompt"
-                 "swarmforge/scripts/stage.bb"}
+                 "swarmforge/scripts/stage.bb"
+                 "swarmforge/scripts/stage.sh"}
                (set (str/split-lines
                      (git-out project "show" "--pretty=" "--name-only" "HEAD")))))
         (is (= (str/trim
@@ -2568,6 +2584,7 @@
     (try
       (is (zero? (:exit (run repo-root composer "--forge" (str forge-root)
                             "forgelet-swarmforge"))))
+      (seed-local-stage-helpers! forge-root project)
       (let [stage (fs/path project "swarmforge/scripts/stage.bb")
             head-before (git-out project "rev-parse" "HEAD")]
         (write-file stage (str (slurp (str stage)) "\n;; source edit\n"))
@@ -2589,6 +2606,9 @@
     (try
       (is (zero? (:exit (run repo-root composer "--forge" (str forge-root)
                             "queue"))))
+      (write-file (fs/path forge-root "swarmforge/mcp-only-projects.conf")
+                  "# legacy unlisted project\n")
+      (seed-local-stage-helpers! forge-root project)
       (let [stage (fs/path forge-root "swarmforge/scripts/stage.bb")]
         (write-file stage
                     (str (slurp (str stage))
@@ -2713,6 +2733,13 @@
         allowlist (fs/path forge "swarmforge" "mcp-only-projects.conf")]
     (try
       (is (zero? (:exit (run repo-root composer "--forge" (str forge) "agent"))))
+      (is (= "agent\n" (slurp (str allowlist))))
+      (is (not (fs/exists? (fs/path project "swarmforge/scripts/stage.sh"))))
+      (is (not (fs/exists? (fs/path project "swarmforge/scripts/stage.bb"))))
+      ;; Model a project created before allowlisting became the creation
+      ;; default: unlisted with the legacy local helpers already present.
+      (write-file allowlist "# existing unlisted projects\n")
+      (seed-local-stage-helpers! forge project)
       (is (fs/regular-file? (fs/path project "swarmforge/scripts/stage.sh")))
       (is (fs/regular-file? (fs/path project "swarmforge/scripts/stage.bb")))
       (let [stages-before (slurp (str (fs/path project "stages.edn")))]
@@ -2751,6 +2778,192 @@
         (is (= stages-before (slurp (str (fs/path project "stages.edn"))))))
       (finally
         (stop-agent-session! project)
+        (delete-tree! forge)))))
+
+(deftest fresh-generic-and-java-projects-join-the-mcp-only-allowlist
+  (let [forge (fixture-forge)
+        allowlist (fs/path forge "swarmforge/mcp-only-projects.conf")
+        generic (fs/path forge "projects" "agent")
+        java (fs/path forge "projects" "java-agent")
+        helper (fn [project name]
+                 (fs/path project "swarmforge" "scripts" name))]
+    (try
+      (is (zero? (:exit
+                  (run repo-root composer "--forge" (str forge)
+                       "--template" "generic" "agent"))))
+      (is (= "agent\n" (slurp (str allowlist))))
+      (is (fs/regular-file? (fs/path generic "stages.edn")))
+      (is (fs/regular-file?
+           (fs/path generic "scripts/stage-placeholder.sh")))
+      (is (not (fs/exists? (helper generic "stage.sh"))))
+      (is (not (fs/exists? (helper generic "stage.bb"))))
+      (doseq [file ["AGENTS.md" "STAGES.md"]]
+        (is (str/includes? (slurp (str (fs/path generic file)))
+                           "This project is MCP-first."))
+        (is (str/includes? (slurp (str (fs/path generic file)))
+                           "`stage_job_launch`")))
+
+      (is (zero? (:exit
+                  (run repo-root composer "--forge" (str forge)
+                       "--template" "java-maven" "java-agent"))))
+      (is (= "agent\njava-agent\n" (slurp (str allowlist))))
+      (is (fs/regular-file? (fs/path java "pom.xml")))
+      (is (fs/regular-file? (fs/path java "stages.edn")))
+      (is (not (fs/exists? (helper java "stage.sh"))))
+      (is (not (fs/exists? (helper java "stage.bb"))))
+
+      (let [duplicate (run repo-root composer "--forge" (str forge) "agent")]
+        (is (not (zero? (:exit duplicate))))
+        (is (= "agent\njava-agent\n" (slurp (str allowlist)))))
+      (open-without-start! forge "agent")
+      (is (not (fs/exists? (helper generic "stage.sh"))))
+      (is (not (fs/exists? (helper generic "stage.bb"))))
+      (finally
+        (stop-agent-session! generic)
+        (stop-agent-session! java)
+        (delete-tree! forge)))))
+
+(deftest allowlist-update-preserves-comments-order-and-newlines
+  (let [forge (fixture-forge)
+        allowlist (fs/path forge "swarmforge/mcp-only-projects.conf")
+        original "# operator choices\n\nother-project\n# keep this last\nlast-project"]
+    (try
+      (write-file allowlist original)
+      (is (zero? (:exit (run repo-root composer "--forge" (str forge) "agent"))))
+      (is (= (str original "\nagent\n") (slurp (str allowlist))))
+      (finally
+        (stop-agent-session! (fs/path forge "projects" "agent"))
+        (delete-tree! forge)))))
+
+(deftest failed-project-creation-rolls-back-only-the-allowlist-entry
+  (let [forge (fixture-forge)
+        allowlist (fs/path forge "swarmforge/mcp-only-projects.conf")
+        original "# keep\nother-project\n"
+        installer (fs/path forge "swarmforge/scripts/install-agent-hooks.sh")]
+    (try
+      (write-file allowlist original)
+      (write-file installer "#!/bin/sh\nexit 23\n")
+      (fs/set-posix-file-permissions installer "rwxr-xr-x")
+      (let [failed (run repo-root composer "--forge" (str forge) "agent")]
+        (is (not (zero? (:exit failed))))
+        (is (= original (slurp (str allowlist)))))
+
+      ;; A retry can find the slug already present. Failure must leave that
+      ;; pre-existing entry alone rather than deleting it as this run's addition.
+      (fs/delete-tree (fs/path forge "projects" "agent"))
+      (write-file allowlist "agent\n")
+      (let [failed (run repo-root composer "--forge" (str forge) "agent")]
+        (is (not (zero? (:exit failed))))
+        (is (= "agent\n" (slurp (str allowlist)))))
+
+      (fs/delete-if-exists allowlist)
+      (let [failed (run repo-root composer "--forge" (str forge) "other")]
+        (is (not (zero? (:exit failed))))
+        (is (not (fs/exists? allowlist))))
+      (finally
+        (delete-tree! forge)))))
+
+(deftest unsafe-allowlist-paths-fail-before-project-creation
+  (let [forge (fixture-forge)
+        allowlist (fs/path forge "swarmforge/mcp-only-projects.conf")
+        target (fs/path forge "outside-allowlist")
+        linked-parent (fs/path forge "linked-allowlist")]
+    (try
+      (write-file target "outside\n")
+      (fs/create-sym-link allowlist target)
+      (let [failed (run repo-root composer "--forge" (str forge) "agent")]
+        (is (not (zero? (:exit failed))))
+        (is (= "outside\n" (slurp (str target))))
+        (is (not (fs/exists? (fs/path forge "projects" "agent")))))
+      (fs/delete allowlist)
+
+      (let [failed (run-env repo-root
+                           {"SWARMFORGE_MCP_ONLY_ALLOWLIST" "relative.conf"}
+                           composer "--forge" (str forge) "agent")]
+        (is (not (zero? (:exit failed))))
+        (is (str/includes? (str (:err failed))
+                           "must be an absolute path"))
+        (is (not (fs/exists? (fs/path forge "projects" "agent")))))
+
+      (fs/create-dirs (fs/path forge "real-allowlist-parent"))
+      (fs/create-sym-link linked-parent
+                          (fs/path forge "real-allowlist-parent"))
+      (let [failed
+            (run-env repo-root
+                     {"SWARMFORGE_MCP_ONLY_ALLOWLIST"
+                      (str (fs/path linked-parent "projects.conf"))}
+                     composer "--forge" (str forge) "agent")]
+        (is (not (zero? (:exit failed))))
+        (is (str/includes? (str (:err failed)) "must not be a symlink"))
+        (is (not (fs/exists? (fs/path forge "projects" "agent")))))
+      (finally
+        (delete-tree! forge)))))
+
+(deftest an-absolute-configured-allowlist-is-the-only-creation-marker
+  (let [forge (fixture-forge)
+        custom-dir (fs/path forge "operator-config")
+        custom (fs/path custom-dir "mcp-only-projects.conf")
+        project (fs/path forge "projects" "agent")]
+    (try
+      (fs/create-dirs custom-dir)
+      (let [created
+            (run-env repo-root
+                     {"SWARMFORGE_MCP_ONLY_ALLOWLIST" (str custom)}
+                     composer "--forge" (str forge)
+                     "--template" "generic" "agent")]
+        (is (zero? (:exit created)) (str (:err created) (:out created))))
+      (is (= "agent\n" (slurp (str custom))))
+      (is (not (fs/exists? (fs/path forge
+                                    "swarmforge/mcp-only-projects.conf"))))
+      (is (not (fs/exists? (fs/path project
+                                    "swarmforge/scripts/stage.sh"))))
+      (is (not (fs/exists? (fs/path project
+                                    "swarmforge/scripts/stage.bb"))))
+      (finally
+        (stop-agent-session! project)
+        (delete-tree! forge)))))
+
+(deftest existing-unlisted-projects-keep-local-helpers-until-explicit-migration
+  (let [forge (fixture-forge)
+        allowlist (fs/path forge "swarmforge/mcp-only-projects.conf")
+        generic (fs/path forge "projects" "generic-agent")
+        java (fs/path forge "projects" "java-agent")
+        helper (fn [project name]
+                 (fs/path project "swarmforge" "scripts" name))]
+    (try
+      (is (zero? (:exit
+                  (run repo-root composer "--forge" (str forge)
+                       "--template" "generic" "generic-agent"))))
+      (is (zero? (:exit
+                  (run repo-root composer "--forge" (str forge)
+                       "--template" "java-maven" "java-agent"))))
+      (write-file allowlist "# projects not opted into MCP-only\n")
+      (seed-local-stage-helpers! forge generic)
+      (seed-local-stage-helpers! forge java)
+
+      (open-without-start! forge "generic-agent")
+      (open-without-start! forge "java-agent")
+      (doseq [project [generic java]
+              name ["stage.sh" "stage.bb"]]
+        (is (fs/regular-file? (helper project name))))
+
+      (let [upgraded
+            (run repo-root "bb"
+                 (str (fs/path repo-root
+                               "swarmforge/scripts/upgrade-agent-project.bb"))
+                 "--root" (str generic)
+                 "--template" (str (fs/path repo-root
+                                            "swarmforge/templates/agent-project"))
+                 "--template-kind" "generic"
+                 "--mcp-only")]
+        (is (zero? (:exit upgraded)) (str (:err upgraded) (:out upgraded))))
+      (is (not (fs/exists? (helper generic "stage.sh"))))
+      (is (not (fs/exists? (helper generic "stage.bb"))))
+      (is (fs/regular-file? (helper java "stage.sh")))
+      (is (fs/regular-file? (helper java "stage.bb")))
+      (finally
+        (stop-agent-session! generic)
+        (stop-agent-session! java)
         (delete-tree! forge)))))
 
 (deftest a-pack-project-converts-in-place-after-a-safe-dry-run

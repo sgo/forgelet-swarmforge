@@ -29,6 +29,29 @@ fail() {
   exit 1
 }
 
+allowlist_tx_dir=""
+allowlist_backup=""
+allowlist_path=""
+allowlist_existed=0
+allowlist_added=0
+
+finish_allowlist_transaction() {
+  local code=$?
+  trap - EXIT
+  if [[ $code -ne 0 && $allowlist_added -eq 1 ]]; then
+    if [[ $allowlist_existed -eq 1 ]]; then
+      cp -p "$allowlist_backup" "$allowlist_path.restore.$$"
+      mv -f "$allowlist_path.restore.$$" "$allowlist_path"
+    else
+      rm -f "$allowlist_path"
+    fi
+  fi
+  if [[ -n "$allowlist_tx_dir" ]]; then
+    rm -rf "$allowlist_tx_dir"
+  fi
+  exit "$code"
+}
+
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 template_name="generic"
 template_set=0
@@ -127,18 +150,11 @@ forge_root="$(cd "$forge_root" && pwd)" || fail "forge root not found"
 [[ -d "$forge_root/swarmforge/scripts" ]] || fail "not a composed forge (no swarmforge/scripts/): $forge_root"
 
 dest="$forge_root/projects/$name"
-allowlist="${SWARMFORGE_MCP_ONLY_ALLOWLIST:-$forge_root/swarmforge/mcp-only-projects.conf}"
 project_key="${name##*/}"
+allowlist_helper="$forge_root/swarmforge/scripts/mcp_only_allowlist.bb"
+[[ -f "$allowlist_helper" ]] ||
+  fail "MCP-only allowlist helper not found: $allowlist_helper"
 mcp_only=0
-if [[ -f "$allowlist" && ! -L "$allowlist" ]] &&
-   awk -v name="$project_key" '
-     /^[[:space:]]*(#|$)/ { next }
-     { line=$0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line) }
-     line == name { found=1 }
-     END { exit(found ? 0 : 1) }
-   ' "$allowlist"; then
-  mcp_only=1
-fi
 
 if [[ "$mode" == convert ]]; then
   if [[ "$template_set" == 0 ]]; then
@@ -164,6 +180,13 @@ if [[ "$mode" == upgrade ]]; then
   fi
   [[ -f "$dest/.swarmforge/single-agent" ]] ||
     fail "not a single-agent project: $dest"
+  listed="$(bb "$allowlist_helper" contains \
+               --forge "$forge_root" --project "$project_key")"
+  case "$listed" in
+    true) mcp_only=1 ;;
+    false) ;;
+    *) fail "MCP-only allowlist lookup returned an invalid result" ;;
+  esac
   if [[ "$template_set" == 0 ]]; then
     language=""
     if [[ -f "$dest/swarmforge/language.conf" ]]; then
@@ -191,6 +214,24 @@ fi
 [[ "$check_only" == 0 ]] || fail "--check is only valid with --upgrade"
 [[ "$apply" == 0 ]] || fail "--apply is only valid with --convert"
 [[ ! -e "$dest" ]] || fail "project already exists: $dest"
+
+mcp_only=1
+allowlist_path="$(bb "$allowlist_helper" check --forge "$forge_root")"
+mkdir -p "$forge_root/tmp"
+allowlist_tx_dir="$(mktemp -d "$forge_root/tmp/swarmforge-allowlist.XXXXXX")"
+if [[ -e "$allowlist_path" ]]; then
+  allowlist_existed=1
+  allowlist_backup="$allowlist_tx_dir/original"
+  cp -p "$allowlist_path" "$allowlist_backup"
+fi
+trap finish_allowlist_transaction EXIT
+allowlist_result="$(bb "$allowlist_helper" add --forge "$forge_root" \
+                        --project "$project_key")"
+case "$allowlist_result" in
+  added) allowlist_added=1 ;;
+  unchanged) ;;
+  *) fail "MCP-only allowlist update returned an invalid result" ;;
+esac
 
 mkdir -p "$dest"
 cp -R "$template_dir/." "$dest/"

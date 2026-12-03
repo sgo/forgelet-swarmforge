@@ -106,17 +106,24 @@ actual Maven evidence in the project rather than a default language choice.
 
 ## MCP-only project preparation
 
-MCP-only stage execution remains disabled by default. A forge-owned
-`swarmforge/mcp-only-projects.conf` may list exact single-agent project names;
-`SWARMFORGE_MCP_ONLY_ALLOWLIST` can select a different file. For those projects,
-fresh composition and explicit upgrade omit the local `stage.sh` and `stage.bb`.
-Only those executables are removed: `stages.edn`, project scripts, task notes
-and stage evidence remain, and runtime refresh keeps the helpers absent.
-Projects outside the allowlist are unchanged.
+Fresh single-agent project creation is MCP-only by default. The forge-owned
+`swarmforge/mcp-only-projects.conf` is the persistent marker in preference to a
+second mode file. Creation validates the project slug and atomically adds it
+once while preserving existing comments and order. If a later creation step
+fails, the prior file is restored. An absolute alternate path may be selected
+with `SWARMFORGE_MCP_ONLY_ALLOWLIST`; relative paths, symlinks and non-regular
+files fail closed before project mutation.
 
-The managed stage guidance block selects the MCP tool sequence only when
-`.swarmforge/mcp/stage-grants.json` is a valid owner-only enabled grant for that
-Family and project. Otherwise it records a clearly marked local-helper fallback.
+New projects omit local `stage.sh` and `stage.bb`, retain `stages.edn`,
+project-owned scripts, task notes and stage evidence, and receive MCP-first
+`AGENTS.md` and `STAGES.md` guidance naming `stage_job_launch`. Runtime refresh
+keeps both helpers absent for an allowlisted project. Running a stage still
+requires a valid project stage grant.
+
+Existing projects outside the allowlist are unchanged and keep their local
+helpers and behavior. The explicit `--mcp-only` upgrade path remains available
+for deliberate migration.
+
 The project pre-commit hook calls the shared `stage approval-status` interface
 instead of treating a missing local helper as success. Missing, unreadable or
 invalid approval state fails closed.

@@ -2,7 +2,6 @@
 
 (ns upgrade-agent-project
   (:require [babashka.fs :as fs]
-            [cheshire.core :as json]
             [clojure.edn :as edn]
             [clojure.pprint :as pprint]
             [clojure.string :as str]))
@@ -95,14 +94,6 @@
        "job is retryable. `stage_job_cancel` and `stage_effective_config` are\n"
        "separate explicit operations. Do not run a shell stage command.\n"
        stage-execution-end))
-(def fallback-stage-execution-block
-  (str stage-execution-begin "\n"
-       "## Stage execution\n\n"
-       "MCP migration fallback: this project is not MCP-first yet. Use the local\n"
-       "stage helper when present. If it is absent, MCP registration with an\n"
-       "enabled project stage grant is required before running a stage.\n"
-       stage-execution-end))
-
 (def legacy-clarify-command-re
   #"pack_dashboard_request\.sh\s+clarify(?:\s|$)")
 
@@ -323,40 +314,8 @@
        (not (re-find legacy-clarify-command-re
                      (when (fs/regular-file? file) (slurp (str file)))))))
 
-(defn mcp-stage-grant-enabled? [root]
-  (let [file (fs/path root ".swarmforge" "mcp" "stage-grants.json")
-        project (str (fs/file-name root))]
-    (try
-      (and (fs/regular-file? file)
-           (not (java.nio.file.Files/isSymbolicLink file))
-           (= #{java.nio.file.attribute.PosixFilePermission/OWNER_READ
-                java.nio.file.attribute.PosixFilePermission/OWNER_WRITE}
-              (fs/posix-file-permissions file))
-           (let [grant (json/parse-string (slurp (str file)) true)
-                 family (:family grant)
-                 stages (:stages grant)]
-             (and (map? grant)
-                  (= #{:family :project :stages} (set (keys grant)))
-                  (string? family)
-                  (re-matches #"[A-Za-z0-9][A-Za-z0-9._-]{0,127}" family)
-                  (= project (:project grant))
-                  (vector? stages)
-                  (seq stages)
-                  (every? (fn [stage]
-                            (and (map? stage)
-                                 (= #{:name :timeoutSeconds} (set (keys stage)))
-                                 (string? (:name stage))
-                                 (re-matches #"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
-                                             (:name stage))
-                                 (int? (:timeoutSeconds stage))
-                                 (<= 1 (:timeoutSeconds stage) 604800)))
-                          stages))))
-      (catch Exception _ false))))
-
 (defn stage-execution-block [root]
-  (if (mcp-stage-grant-enabled? root)
-    mcp-stage-execution-block
-    fallback-stage-execution-block))
+  mcp-stage-execution-block)
 
 (defn stage-execution-current? [file root]
   (managed-block-in-place?
