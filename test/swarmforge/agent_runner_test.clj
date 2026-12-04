@@ -4,6 +4,7 @@
             [clojure.test :refer [deftest is testing]]))
 
 (load-file (str (fs/path (fs/cwd) "swarmforge" "scripts" "agent-runner.bb")))
+(load-file (str (fs/path (fs/cwd) "swarmforge" "scripts" "stage.bb")))
 
 (defn write-file [path text]
   (fs/create-dirs (fs/parent path))
@@ -79,10 +80,12 @@
       :progress "command 1/1 completed"})))
 
 (defn create-stage-wake! [root id]
-  (let [wake-id (str "req-" id)]
-    (pack-dashboard-request/create-stage-completion! root id)
-    (stage-jobs/update-job!
-     root id #(assoc % :wake_request_id wake-id))
+  (let [queued? (stage/queue-stage-job-wake! root id "joined" [1 2])
+        wake-id (when queued?
+                  (:wake_request_id (stage-jobs/load-job root id)))]
+    (when-not (= (str "req-" id) wake-id)
+      (throw (ex-info "stage completion persisted the wrong request id"
+                      {:job-id id :request-id wake-id})))
     wake-id))
 
 (defn run-runner-tick! [root pane]
@@ -598,7 +601,11 @@
       (write-stage-job! root {:id job-id :card-id "card-typed"})
       (finish-stage-job! root job-id "succeeded")
       (let [wake-id (create-stage-wake! root job-id)
+            wake-request (agent-runner/pending-request root)
             operator-id "req-after-stage"]
+        (is (= wake-id (:wake_request_id (stage-jobs/load-job root job-id))))
+        (is (= :stage-completion
+               (agent-runner/request-delivery-kind root wake-request)))
         (pack-dashboard-request/create-request!
          root "Ordinary operator follow-up" operator-id)
         (is (= wake-id (:id (agent-runner/pending-request root)))

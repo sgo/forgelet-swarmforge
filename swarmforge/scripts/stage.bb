@@ -1163,24 +1163,55 @@
                    :handshake_at (now)))
   reason)
 
+(defn expected-stage-wake-request-id [id]
+  (str "req-" id))
+
+(defn stage-wake-request-id [id output]
+  (let [request-id (some-> output str/trim not-empty)]
+    (when (and request-id
+               (re-matches
+                #"req-stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139}"
+                request-id)
+               (= request-id (expected-stage-wake-request-id id)))
+      request-id)))
+
+(defn failed-stage-wake-handshake!
+  [root id result]
+  (let [diagnostic (stage-jobs/bounded-progress
+                    (str "exit " (:exit result)
+                         "; stderr: " (pr-str (:err result))
+                         "; stdout: " (pr-str (:out result))))
+        reason (stage-jobs/bounded-progress
+                (str "stage completion handshake failed: " diagnostic))]
+    (stage-jobs/update-job!
+     root id #(-> %
+                  (dissoc :wake_request_id)
+                  (assoc :wake_error diagnostic
+                         :handshake_status "failed"
+                         :handshake_error reason
+                         :reconcile_error reason
+                         :handshake_at (now))))
+    reason))
+
 (defn queue-stage-job-wake!
   [root id handshake-status event-seq]
   (let [request-script (fs/path script-dir "pack_dashboard_request.sh")
         result (sh/sh (str request-script) "create-stage-event"
                       "--root" (str root)
-                      "--job-id" id)]
-    (if (zero? (:exit result))
-      (stage-jobs/update-job!
-       root id #(assoc %
-                       :wake_request_id (str/trim (:out result))
-                       :handshake_status handshake-status
-                       :handshake_event_seq event-seq
-                       :handshake_at (now)))
-      (stage-jobs/update-job!
-       root id #(assoc % :wake_error
-                       (stage-jobs/bounded-progress
-                        (str (:err result) (:out result))))))
-    (zero? (:exit result))))
+                      "--job-id" id)
+        request-id (stage-wake-request-id id (:out result))]
+    (if (and (zero? (:exit result)) request-id)
+      (do
+        (stage-jobs/update-job!
+         root id #(assoc %
+                         :wake_request_id request-id
+                         :handshake_status handshake-status
+                         :handshake_event_seq event-seq
+                         :handshake_at (now)))
+        true)
+      (do
+        (failed-stage-wake-handshake! root id result)
+        false))))
 
 (defn coordinate-stage-job-wake! [root id terminal-event]
   (let [wait-ms (handshake-wait-ms)

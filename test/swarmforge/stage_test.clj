@@ -881,6 +881,7 @@
           (is (= "joined" (:handshake_status (stage-job root id))))
           (is (= "completed" (get-in parsed [:job :state]))))
           (let [job (stage-job root id)]
+            (is (= (str "req-" id) (:wake_request_id job)))
             (is (not (stage-jobs/process-live? (:pid job))))
             (is (not (stage-jobs/process-live? (:command_pid job)))))
 
@@ -1049,6 +1050,61 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest stage-completion-creation-returns-the-persisted-request-id
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-stage-completion-id."})
+        job-id "stage-job-work-completion-identity"
+        request-id (str "req-" job-id)
+        script (fs/path repo-root "swarmforge" "scripts"
+                        "pack_dashboard_request.bb")]
+    (try
+      (let [created (pack-dashboard-request/create-stage-completion! root job-id)
+            replayed (pack-dashboard-request/create-stage-completion! root job-id)]
+        (is (= request-id (:id created)))
+        (is (= created replayed))
+        (is (= request-id (:request-file-id created)))
+        (is (pack-dashboard-request/stage-completion-record? created)))
+      (let [created (run-script script root "create-stage-event"
+                                "--root" (str root) "--job-id" job-id)
+            replayed (run-script script root "create-stage-event"
+                                 "--root" (str root) "--job-id" job-id)]
+        (is (zero? (:exit created)) (:err created))
+        (is (zero? (:exit replayed)) (:err replayed))
+        (is (= request-id (str/trim (:out created))))
+        (is (= request-id (str/trim (:out replayed)))))
+      (finally
+        (delete-tree-best-effort root)))))
+
+(deftest stage-wake-handshake-rejects-untrusted-helper-identities
+  (doseq [[case-name output]
+          [["blank" ""]
+           ["literal-nil" "nil\n"]
+           ["other-job" "req-stage-job-work-handshake-other\n"]]]
+    (let [root (fs/create-temp-dir
+                {:dir "/tmp" :prefix (str "sf-wake-id-" case-name ".")})
+          id "stage-job-work-handshake-identity"
+          _job (handshake-job! root id)
+          result
+          (with-redefs-fn
+            {(ns-resolve 'clojure.java.shell 'sh)
+             (fn [& _]
+               {:exit 0 :out output :err ""})}
+            #(stage-call "queue-stage-job-wake!" root id "joined" [1 2]))]
+      (try
+        (is (false? result) case-name)
+        (let [stored (stage-job root id)]
+          (is (= "failed" (:handshake_status stored)) case-name)
+          (is (not (contains? stored :wake_request_id)) case-name)
+          (is (string? (:handshake_error stored)) case-name)
+          (is (<= (count (:handshake_error stored)) 160) case-name)
+          (is (string? (:wake_error stored)) case-name)
+          (is (<= (count (:wake_error stored)) 160) case-name))
+        (is (not (fs/exists?
+                  (fs/path root ".swarmforge" "dashboard" "requests"
+                           "pending" (str "req-" id ".request"))))
+            case-name)
+        (finally
+          (delete-tree-best-effort root))))))
+
 (deftest completion-handshake-joins-in-either-order-with-a-bounded-fallback
   (let [wait-var (get (ns-publics 'stage) 'handshake-wait-ms)
         with-short-wait #(with-redefs-fn {wait-var (constantly 500)} %)]
@@ -1071,7 +1127,8 @@
             (is (= ["terminal" "yield-ready"] (mapv :event events)))
             (is (= [1 2] (mapv :seq events)))
             (is (< (:offset (first events)) (:offset (second events))))
-            (is (= "joined" (:handshake_status stored))))
+            (is (= "joined" (:handshake_status stored)))
+            (is (= (str "req-" id) (:wake_request_id stored))))
           (finally
             (future-cancel appender)
             (delete-tree-best-effort root)))))
@@ -1088,7 +1145,9 @@
           (with-short-wait
             #(is (= true
                     (stage-call "coordinate-stage-job-wake!" root id terminal))))
-          (is (= "joined" (:handshake_status (stage-job root id))))
+          (let [stored (stage-job root id)]
+            (is (= "joined" (:handshake_status stored)))
+            (is (= (str "req-" id) (:wake_request_id stored))))
           (finally
             (delete-tree-best-effort root)))))
 
@@ -1102,8 +1161,10 @@
           (with-redefs-fn {wait-var (constantly 50)}
             #(is (= true
                     (stage-call "coordinate-stage-job-wake!" root id terminal))))
-          (is (= "fallback-terminal-only"
-                 (:handshake_status (stage-job root id))))
+          (let [stored (stage-job root id)]
+            (is (= "fallback-terminal-only"
+                   (:handshake_status stored)))
+            (is (= (str "req-" id) (:wake_request_id stored))))
           (is (= 1
                  (count
                   (filter #(fs/regular-file? %)

@@ -895,10 +895,26 @@
                  (re-matches #"stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139}"
                              job-id))
     (exit! 1 "Stage job id is invalid"))
-  (create-request-record!
-   root (str "Work complete for stage job " job-id)
-   (str "req-" job-id) :stage-completion
-   stage-event-source stage-completion-event-kind no-reply-policy))
+  (let [request-id (str "req-" job-id)]
+    (create-request-record!
+     root (str "Work complete for stage job " job-id)
+     request-id :stage-completion
+     stage-event-source stage-completion-event-kind no-reply-policy)
+    (request-entry
+     (or (when (fs/regular-file? (request-file (pending-dir root) request-id))
+           (request-file (pending-dir root) request-id))
+         (when (fs/regular-file? (request-file (done-dir root) request-id))
+           (request-file (done-dir root) request-id))
+         (exit! 1 "Stage completion request was not persisted")))))
+
+(defn stage-completion-request-id [entry job-id]
+  (let [request-id (:id entry)]
+    (when-not (and (string? request-id)
+                   (re-matches request-id-re request-id)
+                   (= request-id (str "req-" job-id))
+                   (stage-completion-record? entry))
+      (exit! 1 "Stage completion helper returned an invalid request id"))
+    request-id))
 
 (defn find-pending [root id]
   (let [file (request-file (pending-dir root) id)]
@@ -1402,7 +1418,9 @@
     "create-stage-event"
     (let [root (or (parse-flag args "--root") (project-root))
           job-id (parse-flag args "--job-id")]
-      (println (:id (create-stage-completion! root job-id))))
+      (println
+       (stage-completion-request-id
+        (create-stage-completion! root job-id) job-id)))
     "list" (let [root (or (parse-flag args "--root") (project-root))]
              (doseq [item (list-requests root)]
                (println (str (:id item) "\t" (:status item) "\t" (:body item)))))
