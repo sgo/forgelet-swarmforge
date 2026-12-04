@@ -1241,6 +1241,16 @@ README — is the authority for current backend assignments and topology.
 - At least one configured agent backend: `grok`, `codex`, `claude`, or
   `copilot`
 
+### Test client configuration isolation
+
+Layer tests that launch project or forge startup helpers run with a disposable,
+owner-only `CODEX_HOME` under the fixture's `tmp/` directory. The shared harness
+creates it per subprocess and removes it after success, failure or interruption;
+a test may supply its own temporary `CODEX_HOME` override. Tests must never use
+the operator's live Codex or Claude configuration as mutable input. Registration
+suites in the MCP, Host and app projects already use explicit disposable client
+homes and preserve unrelated provider, project and MCP settings.
+
 ## For the rest of SwarmForge
 
 Upstream's README on `main` is the authority for what SwarmForge itself is: the

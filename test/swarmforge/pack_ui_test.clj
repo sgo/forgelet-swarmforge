@@ -36,14 +36,20 @@
 (defn run
   [{:keys [dir env ok?]} & args]
   (hermetic/guard! dir args)
-  (let [result (apply sh/sh (concat args [:dir (str dir)
-                                          :env (merge {"PATH" (System/getenv "PATH")
-                                                       "GIT_CONFIG_NOSYSTEM" "1"}
-                                                      env)]))]
-    (when (and (not (false? ok?)) (not= 0 (:exit result)))
-      (throw (ex-info (str "Command failed: " (str/join " " args))
-                      (assoc result :args args))))
-    result))
+  (hermetic/with-isolated-codex-home
+    dir env
+    (fn [env]
+      (let [result (apply sh/sh
+                          (concat args
+                                  [:dir (str dir)
+                                   :env (merge
+                                         {"PATH" (System/getenv "PATH")
+                                          "GIT_CONFIG_NOSYSTEM" "1"}
+                                         env)]))]
+        (when (and (not (false? ok?)) (not= 0 (:exit result)))
+          (throw (ex-info (str "Command failed: " (str/join " " args))
+                          (assoc result :args args))))
+        result))))
 
 (defn write-file [path text]
   (fs/create-dirs (fs/parent path))

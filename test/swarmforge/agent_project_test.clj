@@ -44,15 +44,24 @@
           (concat [(first args) "--template" "java-maven"] (rest args))
           args)]
     (hermetic/guard! dir args)
-    (apply sh/sh (concat args [:dir (str dir)]))))
+    (hermetic/with-isolated-codex-home
+      dir {}
+      (fn [env]
+        (apply sh/sh (concat args
+                             [:dir (str dir)
+                              :env (merge {"PATH" (System/getenv "PATH")}
+                                          env)]))))))
 
 (defn run-env
   [dir env & args]
   (hermetic/guard! dir args)
-  (apply sh/sh
-         (concat args
-                 [:dir (str dir)
-                  :env (merge {"PATH" (System/getenv "PATH")} env)])))
+  (hermetic/with-isolated-codex-home
+    dir env
+    (fn [env]
+      (apply sh/sh
+             (concat args
+                     [:dir (str dir)
+                      :env (merge {"PATH" (System/getenv "PATH")} env)])))))
 
 (defn tmp-dir []
   (fs/create-temp-dir {:dir "/tmp" :prefix "sf-agent-project."}))

@@ -25,14 +25,20 @@
 (defn run
   [{:keys [dir env ok?]} & args]
   (hermetic/guard! dir args)
-  (let [result (apply sh/sh (concat args [:dir (str dir)
-                                          :env (merge {"PATH" (System/getenv "PATH")
-                                                       "GIT_CONFIG_NOSYSTEM" "1"}
-                                                      env)]))]
-    (when (and (not (false? ok?)) (not= 0 (:exit result)))
-      (throw (ex-info (str "Command failed: " (str/join " " args))
-                      (assoc result :args args))))
-    result))
+  (hermetic/with-isolated-codex-home
+    dir env
+    (fn [env]
+      (let [result (apply sh/sh
+                          (concat args
+                                  [:dir (str dir)
+                                   :env (merge
+                                         {"PATH" (System/getenv "PATH")
+                                          "GIT_CONFIG_NOSYSTEM" "1"}
+                                         env)]))]
+        (when (and (not (false? ok?)) (not= 0 (:exit result)))
+          (throw (ex-info (str "Command failed: " (str/join " " args))
+                          (assoc result :args args))))
+        result))))
 
 (defn symlink-dashboard-command! [bin command]
   (when-let [target (fs/which command)]
@@ -2172,6 +2178,92 @@
       (finally
         (fs/delete-tree root)
         (fs/delete-tree home)))))
+
+(deftest project-start-trust-uses-a-disposable-owner-only-codex-home
+  ;; Given a project-start path that writes Codex trust
+  ;; When a test invokes it without supplying CODEX_HOME
+  ;; Then the write lands in a temporary owner-only home under the fixture and
+  ;; the live operator configuration remains byte-identical
+  (let [root (tmp-dir)
+        wt (str (fs/absolutize root))
+        marker (fs/path root ".swarmforge-codex-home")
+        before (hermetic/operator-codex-config-fingerprint)]
+    (try
+      (let [result
+            (run {:dir root}
+                 "sh" "-c"
+                 (str "set -eu\n"
+                      "bb \"$1\" --test-ensure-codex-trust \"$2\"\n"
+                      "grep -F \"[projects.\\\"$2\\\"]\" "
+                      "\"$CODEX_HOME/config.toml\" >/dev/null\n"
+                      "mode=$(stat -f '%Lp' \"$CODEX_HOME\" 2>/dev/null || "
+                      "stat -c '%a' \"$CODEX_HOME\")\n"
+                      "test \"$mode\" = \"700\"\n"
+                      "printf '%s' \"$CODEX_HOME\" > .swarmforge-codex-home\n")
+                 "fixture"
+                 (script "swarmforge.bb")
+                 wt)
+            home (fs/path (slurp (str marker)))
+            canonical-root (fs/canonicalize root)]
+        (is (zero? (:exit result)) (str (:err result) (:out result)))
+        (is (str/starts-with?
+             (str (fs/canonicalize home))
+             (str (fs/path canonical-root "tmp" "codex-home."))))
+        (is (not (fs/exists? home)))
+        (is (= before (hermetic/operator-codex-config-fingerprint))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest explicit-codex-home-overrides-survive-the-harness
+  (let [root (tmp-dir)
+        home (fs/path root "explicit-codex-home")]
+    (try
+      (fs/create-dirs home)
+      (fs/set-posix-file-permissions home "rwx------")
+      (let [result
+            (run {:dir root
+                  :env {"CODEX_HOME" (str home)}}
+                 "sh" "-c"
+                 "printf '%s' \"$CODEX_HOME\" > explicit-home-path")
+            reported
+            (str (fs/canonicalize
+                  (fs/path (slurp (str (fs/path root
+                                               "explicit-home-path"))))))]
+        (is (zero? (:exit result)) (:err result))
+        (is (= (str (fs/canonicalize home)) reported))
+        (is (fs/directory? home)))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest disposable-codex-home-is-removed-on-success-and-failure
+  (let [root (tmp-dir)
+        seen (atom [])]
+    (try
+      (hermetic/with-isolated-codex-home
+        root {}
+        (fn [env]
+          (let [home (fs/path (get env "CODEX_HOME"))]
+            (swap! seen conj home)
+            (is (fs/directory? home))
+            (is (= "rwx------"
+                   (fs/posix->str
+                    (fs/posix-file-permissions home)))))))
+      (is (not (fs/exists? (first @seen))))
+
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"fixture failure"
+           (hermetic/with-isolated-codex-home
+             root {}
+             (fn [env]
+               (let [home (fs/path (get env "CODEX_HOME"))]
+                 (swap! seen conj home)
+                 (is (fs/directory? home))
+                 (throw (ex-info "fixture failure" {})))))))
+      (is (not (fs/exists? (second @seen))))
+      (is (= 2 (count @seen)))
+      (finally
+        (fs/delete-tree root)))))
 
 (deftest the-tool-registry-knows-each-languages-recipe
   ;; Given the shared tool registry

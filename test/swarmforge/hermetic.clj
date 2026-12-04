@@ -1,6 +1,8 @@
 (ns swarmforge.hermetic
   (:require [babashka.fs :as fs]
-            [clojure.string :as str]))
+            [clojure.string :as str])
+  (:import (java.math BigInteger)
+           (java.security MessageDigest)))
 
 (defn canonical [path]
   (str (try
@@ -23,6 +25,62 @@
   ["--restart-role" "--restart-dead-roles" "--start-project" "--stop-project"
    "--open-project" "--close-project" "--test-start-pack-web"
    "--test-stop-pack-web" "--test-reset-pack-web-state"])
+
+(defn delete-tree-best-effort [path]
+  (try
+    (fs/delete-tree path)
+    (catch Exception _
+      ;; Cleanup must never replace the outcome of the test that owns the tree.
+      nil)))
+
+(defn disposable-codex-home [dir]
+  (let [parent (fs/path dir "tmp")
+        _ (fs/create-dirs parent)
+        home (fs/create-temp-dir {:dir parent :prefix "codex-home."})]
+    (fs/set-posix-file-permissions home "rwx------")
+    {:home home :parent parent}))
+
+(defn with-isolated-codex-home
+  "Run f with a test-owned CODEX_HOME unless env explicitly supplies one.
+
+  The generated home is owner-only and removed after success, exception or
+  interruption. An explicit CODEX_HOME belongs to the caller and is never
+  removed here."
+  [dir env f]
+  (if (contains? env "CODEX_HOME")
+    (f env)
+    (let [{:keys [home parent]} (disposable-codex-home dir)]
+      (try
+        (f (assoc env "CODEX_HOME" (str home)))
+        (finally
+          (delete-tree-best-effort home)
+          (try
+            (fs/delete-if-exists parent)
+            (catch Exception _
+              ;; Another fixture subprocess may still own this shared parent.
+              nil)))))))
+
+(defn codex-config-path []
+  (fs/path (or (not-empty (System/getenv "CODEX_HOME"))
+               (fs/path (System/getProperty "user.home") ".codex"))
+           "config.toml"))
+
+(defn file-fingerprint [path]
+  (if (fs/regular-file? path)
+    {:exists true
+     :size (fs/size path)
+     :permissions (fs/posix->str
+                   (fs/posix-file-permissions path))
+     :sha256
+     (let [digest (MessageDigest/getInstance "SHA-256")]
+       (format "%064x"
+               (BigInteger. 1
+                            (.digest digest
+                                     (fs/read-all-bytes path)))))}
+    {:exists false}))
+
+(defn operator-codex-config-fingerprint []
+  (file-fingerprint (codex-config-path)))
 
 (defn lifecycle-targets [program options dir]
   (case program
