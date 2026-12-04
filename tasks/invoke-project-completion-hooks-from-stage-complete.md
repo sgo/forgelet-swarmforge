@@ -74,7 +74,15 @@ the change should proceed through the normal project pipeline with tests.
 - An MCP-only disposable project completes and invokes its hook without a local
   stage helper.
 
+## Verification
+
+- The focused completion-hook tests pass for board ordering, bounded run-hook
+  environment, missing and non-executable hooks, role-worktree deferral,
+  successful push, failed push, concurrent completion and replay.
+- `bb test` passed with 573 tests and 4,978 assertions, followed by all 20
+  dashboard Playwright tests.
+- The formal detached `code` stage passed on the committed source tree.
+
 ## Operator acceptance
 
-After release and composition, complete one keynest card through MCP and confirm
-the project-owned hook pushes the completed branch exactly once.
+- owner: operator | environment: keynest project through Forgelet MCP | checks: after release and composition, complete one keynest card and confirm its project-owned completion hook pushes the completed branch exactly once | status: pending
