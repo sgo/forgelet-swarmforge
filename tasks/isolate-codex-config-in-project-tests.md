@@ -85,4 +85,4 @@ Codex configuration.
 
 ## Operator acceptance
 
-- owner: operator | environment: installed Forgelet layer and live Codex configuration | checks: after deployment, rerun the relevant project tests, confirm the real `~/.codex/config.toml` remains byte-identical, and confirm no `/tmp/sf-script.*` fixture tables return | status: pending
+- owner: operator | environment: installed Forgelet layer and live Codex configuration | checks: after deployment, rerun the relevant project tests, confirm the operator Codex configuration remains byte-identical, and confirm no temporary fixture project tables return | status: pending
