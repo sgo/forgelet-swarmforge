@@ -65,8 +65,24 @@ Codex configuration.
 - Do not use the operator's actual client config as a test fixture.
 - Do not weaken registration preservation or path validation.
 
+## Verification
+
+- The shared harness now creates an owner-only `CODEX_HOME` under the fixture,
+  supports explicit test-owned overrides, and removes generated homes on
+  success and failure without masking the test result.
+- `bb test` passed with 576 tests, 4,992 assertions and all 20 dashboard
+  Playwright tests. The formal detached `code` stage passed on the committed
+  tree.
+- The operator config remained byte-identical through the full suite at
+  `ddb174b4c7bdd8b72222b502d59b281df69ef105ddb1fcf2636d5dd11434a840`
+  with mode `0600`.
+- A mode-`0600` backup was written to
+  `~/.codex/config.toml.before-sf-script-cleanup-20261204T151347Z`.
+  Cleanup removed exactly 14 `/tmp/sf-script.*` project tables and preserved all
+  9 real project tables.
+- The MCP and Host isolated client-registration preservation suites passed,
+  including unrelated provider, trust, MCP, shell-policy and TUI settings.
+
 ## Operator acceptance
 
-After the source fix is deployed, run the relevant project tests and confirm the
-real `~/.codex/config.toml` remains byte-identical; then clean only the existing
-`/tmp/sf-script.*` fixture entries.
+- owner: operator | environment: installed Forgelet layer and live Codex configuration | checks: after deployment, rerun the relevant project tests, confirm the real `~/.codex/config.toml` remains byte-identical, and confirm no `/tmp/sf-script.*` fixture tables return | status: pending
