@@ -16,6 +16,7 @@
 (load-file (str (fs/path (fs/parent *file*) "stage_jobs.bb")))
 
 (def script-dir (fs/parent *file*))
+(load-file (str (fs/path script-dir "pack_dashboard_request.bb")))
 
 (def usage-text
   (str "Usage:\n"
@@ -2445,6 +2446,17 @@
         (save-state root (:task config)
                     (assoc-in running [:complete :hook] outcome))))))
 
+(defn reconcile-routed-card-request! [root card state]
+  (if-let [completed
+           (pack-dashboard-request/complete-routed-card-request!
+            root (:id card))]
+    (do
+      (println (str "routed-card request " (:id completed) ": "
+                    (:status completed)
+                    " (" (:kind completed) ")"))
+      (assoc-in state [:complete :routed_request] completed))
+    state))
+
 (defn replay-completion!
   "Finish or report a completion already recorded for this HEAD tree. The
   creation of the completion record is the idempotency boundary: once it exists,
@@ -2456,9 +2468,9 @@
                (= tree (head-tree root)))
       (let [promoted (promote-completed-card!
                       root config card (:promotion_output complete))
-            _ (save-state root (:task config)
-                          (assoc-in state [:complete :promotion_output] promoted))
             state (assoc-in state [:complete :promotion_output] promoted)
+            state (reconcile-routed-card-request! root card state)
+            _ (save-state root (:task config) state)
             state (ensure-completion-hook! root config state)
             report (:operator_acceptance complete)]
         (println (operator-acceptance-summary report))
@@ -2509,6 +2521,7 @@
                 promoted (promote-completed-card! root config card "")
                 state (assoc-in complete-state
                                 [:complete :promotion_output] promoted)
+                state (reconcile-routed-card-request! root card state)
                 _ (save-state root (:task config) state)
                 state (ensure-completion-hook! root config state)]
             (println (operator-acceptance-summary report))

@@ -640,6 +640,148 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest routed-cards-deliver-as-system-work-and-release-the-next-card
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-routed."})
+        first-id "req-promote-task-first"
+        second-id "req-promote-task-second"]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root first-id "first-card" "task-first" "First card body\n")
+      (let [request (agent-runner/pending-request root)
+            calls (atom [])]
+        (is (= first-id (:id request)))
+        (is (= :routed-card
+               (agent-runner/request-delivery-kind root request)))
+        (with-redefs [agent-runner/tmux
+                      (fn [_ & args]
+                        (swap! calls conj (vec args))
+                        {:exit 0})]
+          (agent-runner/send-request! root request))
+        (let [buffer (sent-buffer @calls)]
+          (is (string? buffer))
+          (is (str/includes? buffer (str "[system " first-id "]")))
+          (is (str/includes? buffer "First card body"))
+          (is (str/includes? buffer "Task ID: task-first"))
+          (is (not (str/includes? buffer "Answer with:")))
+          (is (not (str/includes? buffer "answer ")))
+          (is (not (str/includes? (agent-runner/continuation-text root request)
+                                  "Answer with:")))))
+
+      (let [completed
+            (pack-dashboard-request/complete-routed-card-request!
+             root "task-first")
+            done (pack-dashboard-request/request-entry
+                  (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                           (str first-id ".request")))]
+        (is (= first-id (:id completed)))
+        (is (= :routed-card (:kind completed)))
+        (is (= "done" (:status done)))
+        (is (<= (count (:response done)) 500))
+        (is (str/includes? (:response done) "task-first completed")))
+
+      (pack-dashboard-request/create-routed-card!
+       root second-id "second-card" "task-second" "Second card body\n")
+      (let [next-request (agent-runner/pending-request root)
+            calls (atom [])]
+        (is (= second-id (:id next-request)))
+        (with-redefs [agent-runner/tmux
+                      (fn [_ & args]
+                        (swap! calls conj (vec args))
+                        {:exit 0})]
+          (agent-runner/send-request! root next-request))
+        (is (str/includes? (sent-buffer @calls)
+                           (str "[system " second-id "]"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest routed-card-completion-matches-task-and-fails-closed
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-legacy."})]
+    (try
+      (write-file
+       (fs/path root ".swarmforge/dashboard/requests/pending"
+                "req-promote-task-legacy.request")
+       (str "id: req-promote-task-legacy\n"
+            "status: pending\n"
+            "event_source: operator\n"
+            "event_kind: operator-request\n"
+            "reply_policy: required\n"
+            "created_at: 2026-12-04T20:00:00Z\n\n"
+            "New routed card: legacy-card\n"
+            "Task ID: task-legacy\n\n"
+            "Legacy routed body\n"))
+      (pack-dashboard-request/create-request!
+       root "Unrelated operator conversation" "req-unrelated")
+      (let [legacy (agent-runner/parse-request
+                    (fs/path root ".swarmforge/dashboard/requests/pending"
+                             "req-promote-task-legacy.request"))]
+        (is (= :routed-card
+               (agent-runner/request-delivery-kind root legacy)))
+        (is (= "task-legacy" (:task_id legacy)))
+        (is (= :legacy-routed-card
+               (:kind
+                (pack-dashboard-request/complete-routed-card-request!
+                 root "task-legacy")))))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge/dashboard/requests/done"
+                    "req-promote-task-legacy.request")))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge/dashboard/requests/pending"
+                    "req-unrelated.request")))
+
+      (write-file
+       (fs/path root ".swarmforge/dashboard/requests/pending"
+                "req-promote-task-mixed.request")
+       (str "id: req-promote-task-mixed\n"
+            "status: pending\n"
+            "event_source: stage-job\n"
+            "event_kind: routed-card\n"
+            "reply_policy: none\n"
+            "task_id: task-mixed\n"
+            "card_id: task-mixed\n"
+            "created_at: 2026-12-04T20:00:00Z\n\n"
+            "New routed card: mixed-card\n"
+            "Task ID: task-mixed\n\n"
+            "Mixed event body\n"))
+      (let [mixed (agent-runner/parse-request
+                   (fs/path root ".swarmforge/dashboard/requests/pending"
+                            "req-promote-task-mixed.request"))]
+        (is (= :invalid-event (:event-type mixed)))
+        (is (= :invalid-event
+               (agent-runner/request-delivery-kind root mixed)))
+        (is (nil? (pack-dashboard-request/complete-routed-card-request!
+                   root "task-mixed")))
+        (is (fs/regular-file?
+             (fs/path root ".swarmforge/dashboard/requests/pending"
+                      "req-promote-task-mixed.request"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest concurrent-routed-card-completion-does-not-close-another-card
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-concurrent."})]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root "req-promote-task-a" "card-a" "task-a" "Card A\n")
+      (pack-dashboard-request/create-routed-card!
+       root "req-promote-task-b" "card-b" "task-b" "Card B\n")
+      (let [results (mapv deref
+                          [(future
+                             (pack-dashboard-request/complete-routed-card-request!
+                              root "task-a"))
+                           (future
+                             (pack-dashboard-request/complete-routed-card-request!
+                              root "task-a"))])]
+        (is (every? #(= "req-promote-task-a" (:id %)) results)))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge/dashboard/requests/done"
+                    "req-promote-task-a.request")))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge/dashboard/requests/pending"
+                    "req-promote-task-b.request")))
+      (is (= "req-promote-task-b"
+             (:id (agent-runner/pending-request root))))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest ordinary-operator-requests-remain-typed-and-require-separate-answers
   (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-operator."})
         pane "Ask Codex to do anything\n"

@@ -15,6 +15,7 @@
 (load-file (str (fs/path script-dir "forge.bb")))
 (load-file (str (fs/path script-dir "completed_card_report.bb")))
 (load-file (str (fs/path script-dir "stage_jobs.bb")))
+(load-file (str (fs/path script-dir "pack_dashboard_request.bb")))
 (def pane-shell-command? @(requiring-resolve 'pane-tree/shell-command?))
 (def pane-classify @(requiring-resolve 'pane-tree/classify-pane))
 (def pane-observe @(requiring-resolve 'pane-tree/observe-pane))
@@ -1466,6 +1467,17 @@
         source (chat-source headers)
         action (chat-action root headers)
         clarification (clarification-metadata headers)
+        event (pack-dashboard-request/request-event-classification headers)
+        task-id (or (pack-dashboard-request/safe-task-id
+                     (get headers "task_id"))
+                    (pack-dashboard-request/safe-task-id
+                     (:task-id
+                      (pack-dashboard-request/routed-body-identity body))))
+        task-name (or (pack-dashboard-request/safe-task-name
+                       (get headers "task_name"))
+                      (pack-dashboard-request/safe-task-name
+                       (:task-name
+                        (pack-dashboard-request/routed-body-identity body))))
         reply-to (when (valid-clarification-id? (get headers "clarification_id"))
                    (get headers "clarification_id"))]
     (cond-> {:id (get headers "id")
@@ -1476,6 +1488,11 @@
       proposal-id (assoc :proposal_id proposal-id)
       thread-id (assoc :thread_id thread-id)
       source (assoc :source source)
+      (:event-source event) (assoc :event_source (:event-source event))
+      (:event-kind event) (assoc :event_kind (:event-kind event))
+      (:reply-policy event) (assoc :reply_policy (:reply-policy event))
+      task-id (assoc :task_id task-id)
+      task-name (assoc :task_name task-name)
       action (assoc :actions [action])
       clarification (merge clarification)
       (and reply-to (not clarification)) (assoc :clarification_id reply-to)))))
@@ -1530,7 +1547,7 @@
 
 (defn render-chat-request
   [{:keys [id status body response created_at updated_at thread_id source
-           event_source event_kind reply_policy
+           event_source event_kind reply_policy task_id task_name
            proposal_id author direction kind clarification_id reference_id
            attention_state attention answered_at answered_by withdrawn_at seen_at]}]
   (str "id: " id "\n"
@@ -1540,6 +1557,8 @@
        (when event_source (str "event_source: " event_source "\n"))
        (when event_kind (str "event_kind: " event_kind "\n"))
        (when reply_policy (str "reply_policy: " reply_policy "\n"))
+       (when task_id (str "task_id: " task_id "\n"))
+       (when task_name (str "task_name: " task_name "\n"))
        (when proposal_id (str "proposal_id: " proposal_id "\n"))
        (when author (str "author: " author "\n"))
        (when direction (str "direction: " direction "\n"))

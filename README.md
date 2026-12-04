@@ -449,6 +449,16 @@ conflicting queued notes fail closed and leave the row queued. Removing a queued
 row preserves the board body and removes only an exact tracked copy, so an
 active card's reviewed tree is not dirtied by later queued cards.
 
+An active card's dashboard request is a no-reply work event with
+`event_source: operator`, `event_kind: routed-card`, `reply_policy: none`, and
+its exact `task_id`. The agent receives it as a `[system <request-id>]` message;
+delivery and inactivity tracking still apply, but no answer file is requested.
+Successful local or MCP card completion atomically closes that task's request
+with a bounded machine response, allowing the next queued card to be delivered.
+Legacy promoted-card rows are recognized only by their reserved request id and
+exact task identity. Ordinary operator conversation and typed clarifications
+keep their required reply behavior.
+
 Spec approval moves the active card from `spec` to `code` for visibility,
 whether approval is automatic or operator-recorded. It does not run or complete
 the code gate; the card remains in code until the agent records that gate and

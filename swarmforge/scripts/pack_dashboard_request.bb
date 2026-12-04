@@ -132,6 +132,7 @@
 (def chat-source-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,127}")
 (def operator-event-source "operator")
 (def operator-event-kind "operator-request")
+(def routed-card-event-kind "routed-card")
 (def required-reply-policy "required")
 (def stage-event-source "stage-job")
 (def stage-completion-event-kind "stage-completion")
@@ -210,6 +211,14 @@
        :event-kind event-kind
        :reply-policy reply-policy}
 
+      (and (= operator-event-source event-source)
+           (= routed-card-event-kind event-kind)
+           (= no-reply-policy reply-policy))
+      {:type :routed-card
+       :event-source event-source
+       :event-kind event-kind
+       :reply-policy reply-policy}
+
       (and (= stage-event-source event-source)
            (= stage-completion-event-kind event-kind)
            (= no-reply-policy reply-policy))
@@ -228,6 +237,30 @@
 (def stage-wake-body-re
   #"^Work complete for stage job (stage-job-[A-Za-z0-9][A-Za-z0-9._-]{0,139})\s*$")
 (def request-id-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
+(def task-id-re #"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+(defn safe-task-id [value]
+  (let [value (some-> value str/trim not-empty)]
+    (when (and value
+               (re-matches task-id-re value)
+               (not (re-find chat-token-re value)))
+      value)))
+
+(defn safe-task-name [value]
+  (let [value (some-> value str/trim not-empty)]
+    (when (and value
+               (<= (count value) 256)
+               (not (re-find clarification-control-re value))
+               (not (re-find chat-token-re value)))
+      value)))
+
+(def routed-body-re
+  #"(?m)^New routed card: ([^\r\n]{1,256})\r?\nTask ID: ([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?:\r?\n|$)")
+
+(defn routed-body-identity [body]
+  (when-let [[_ task-name task-id] (re-find routed-body-re (or body ""))]
+    {:task-name task-name
+     :task-id task-id}))
 
 (defn stage-wake-job-id [entry]
   (some-> (:body entry)
@@ -546,6 +579,7 @@
 (defn render-request
   [{:strs [id status body response created_at updated_at role
            thread_id source event_source event_kind reply_policy
+           task_id task_name card_id
            proposal_id author direction kind clarification_id
            reference_id attention_state answered_at answered_by withdrawn_at seen_at
            action_type action_proposal_id action_family action_project
@@ -560,6 +594,9 @@
        (when-not (str/blank? event_kind) (str "event_kind: " event_kind "\n"))
        (when-not (str/blank? reply_policy)
          (str "reply_policy: " reply_policy "\n"))
+       (when-not (str/blank? task_id) (str "task_id: " task_id "\n"))
+       (when-not (str/blank? task_name) (str "task_name: " task_name "\n"))
+       (when-not (str/blank? card_id) (str "card_id: " card_id "\n"))
        (when-not (str/blank? proposal_id) (str "proposal_id: " proposal_id "\n"))
        (when-not (str/blank? author) (str "author: " author "\n"))
        (when-not (str/blank? direction) (str "direction: " direction "\n"))
@@ -667,6 +704,12 @@
           reference-id (let [value (some-> (get m "reference_id")
                                            str/trim not-empty)]
                          (when (valid-clarification-id? value) value))
+          routed-identity (routed-body-identity (or (get m "body") ""))
+          task-id (or (safe-task-id (get m "task_id"))
+                      (safe-task-id (:task-id routed-identity)))
+          task-name (or (safe-task-name (get m "task_name"))
+                        (safe-task-name (:task-name routed-identity)))
+          card-id (or (safe-task-id (get m "card_id")) task-id)
           clarification? (and (= "project-agent" (get m "author"))
                               (= "project-agent" (get m "direction"))
                               (= "clarification" (get m "kind"))
@@ -699,6 +742,15 @@
 
         (:reply-policy event)
         (assoc :reply-policy (:reply-policy event))
+
+        task-id
+        (assoc :task_id task-id)
+
+        card-id
+        (assoc :card_id card-id)
+
+        task-name
+        (assoc :task_name task-name)
 
         (:type event)
         (assoc :event-type (:type event))
@@ -745,7 +797,12 @@
 (declare with-request-lock atomic-write-request!)
 
 (defn create-request-record!
-  [root body requested-id expected-type event-source event-kind reply-policy]
+  ([root body requested-id expected-type event-source event-kind reply-policy]
+   (create-request-record!
+    root body requested-id expected-type event-source event-kind reply-policy
+    {}))
+  ([root body requested-id expected-type event-source event-kind reply-policy
+    extra-headers]
    (when (str/blank? body)
      (exit! 1 "Missing request body"))
    (when (and requested-id
@@ -763,20 +820,25 @@
                            (when (fs/regular-file? done) (request-entry done)))]
           (if existing
             (if (and (= expected-type (:event-type existing))
-                     (= (str/trimr body) (str/trimr (:body existing))))
+                     (= (str/trimr body) (str/trimr (:body existing)))
+                     (every? (fn [[key value]]
+                               (= (str value)
+                                  (str (get existing (keyword key)))))
+                             extra-headers))
               existing
               (exit! 1 (str "Request " id
                             " already exists with different content or event kind")))
             (do
               (fs/create-dirs (fs/parent file))
               (atomic-write-request!
-               file {"id" id
-                     "status" "pending"
-                     "body" body
-                     "event_source" event-source
-                     "event_kind" event-kind
-                     "reply_policy" reply-policy
-                     "created_at" now})
+               file (merge {"id" id
+                            "status" "pending"
+                            "body" body
+                            "event_source" event-source
+                            "event_kind" event-kind
+                            "reply_policy" reply-policy
+                            "created_at" now}
+                           extra-headers))
               {:id id
                :header-id id
                :request-file-id id
@@ -787,7 +849,38 @@
                :reply-policy reply-policy
                :event-type expected-type
                :response ""
-               :created_at now})))))))
+               :created_at now}
+              (into {}
+                    (map (fn [[key value]]
+                           [(keyword key) value]))
+                    extra-headers)))))))))
+
+(defn routed-request-id [task-id]
+  (str "req-promote-" task-id))
+
+(defn create-routed-card!
+  [root request-id task-name task-id text]
+  (let [task-id (or (safe-task-id task-id)
+                    (exit! 1 "Routed card task id is invalid"))
+        task-name (or (safe-task-name task-name)
+                      (exit! 1 "Routed card task name is invalid"))
+        request-id (some-> request-id str/trim not-empty)
+        _ (when-not (and request-id
+                         (re-matches request-id-re request-id))
+            (exit! 1 "Routed card request id is invalid"))]
+    (when-not (= request-id (routed-request-id task-id))
+      (exit! 1 "Routed card request id does not match its task id"))
+    (create-request-record!
+     root
+     (str "New routed card: " task-name "\n"
+          "Task ID: " task-id "\n\n"
+          (str/trimr (or text ""))
+          (when-not (str/ends-with? (str/trimr (or text "")) "\n") "\n"))
+     request-id :routed-card
+     operator-event-source routed-card-event-kind no-reply-policy
+     {"task_id" task-id
+      "task_name" task-name
+      "card_id" task-id})))
 
 (defn create-request!
   ([root body] (create-request! root body nil))
@@ -817,14 +910,17 @@
     (when (fs/regular-file? file)
       file)))
 
+(def request-lock-monitor (Object.))
+
 (defn with-request-lock [root f]
   (let [path (fs/path root ".swarmforge" "dashboard" "requests" "requests.lock")
         options (into-array OpenOption [StandardOpenOption/CREATE
                                         StandardOpenOption/WRITE])]
     (fs/create-dirs (fs/parent path))
-    (with-open [channel (FileChannel/open path options)]
-      (.lock channel)
-      (f))))
+    (locking request-lock-monitor
+      (with-open [channel (FileChannel/open path options)]
+        (.lock channel)
+        (f)))))
 
 (defn atomic-write-request! [file headers]
   (fs/create-dirs (fs/parent file))
@@ -832,6 +928,108 @@
                                   :prefix ".chat-record."})]
     (spit (str tmp) (render-request headers))
     (fs/move tmp file {:replace-existing true :atomic-move true})))
+
+(defn routed-card-record? [entry]
+  (let [identity (routed-body-identity (:body entry))
+        task-id (:task_id entry)
+        request-id (:id entry)]
+    (boolean
+     (and (= :routed-card (:event-type entry))
+          (= operator-event-source (:event-source entry))
+          (= routed-card-event-kind (:event-kind entry))
+          (= no-reply-policy (:reply-policy entry))
+          task-id
+          (= task-id (:card_id entry))
+          (= task-id (:task-id identity))
+          (= request-id (:header-id entry))
+          (= request-id (:request-file-id entry))
+          (= request-id (routed-request-id task-id))
+          (or (nil? (:task_name entry))
+              (= (:task_name entry) (:task-name identity)))))))
+
+(defn legacy-routed-card-record? [entry]
+  (let [identity (routed-body-identity (:body entry))
+        task-id (:task_id entry)
+        request-id (:id entry)]
+    (boolean
+     (and (= :operator-request (:event-type entry))
+          task-id
+          (= task-id (:card_id entry))
+          (= task-id (:task-id identity))
+          (= request-id (:header-id entry))
+          (= request-id (:request-file-id entry))
+          (= request-id (routed-request-id task-id))))))
+
+(defn complete-routed-card-request! [root task-id]
+  (let [task-id (or (safe-task-id task-id)
+                    (exit! 1 "Completed card task id is invalid"))
+        id (routed-request-id task-id)]
+    (with-request-lock
+      root
+      (fn []
+        (let [src (request-file (pending-dir root) id)
+              dest (request-file (done-dir root) id)]
+          (cond
+            (fs/regular-file? dest)
+            {:id id :status "done" :replayed true}
+
+            (not (fs/regular-file? src))
+            nil
+
+            :else
+            (let [entry (request-entry src)
+                  identity (routed-body-identity (:body entry))
+                  identity-match?
+                  (and (= id (:id entry))
+                       (= "pending" (:status entry))
+                       (= id (:header-id entry))
+                       (= id (:request-file-id entry))
+                       (= task-id (:task-id identity))
+                       (or (nil? (:task_id entry))
+                           (= task-id (:task_id entry)))
+                       (or (nil? (:card_id entry))
+                           (= task-id (:card_id entry)))
+                       (or (nil? (:task_name entry))
+                           (= (:task_name entry) (:task-name identity))))]
+              (when identity-match?
+                (let [kind (cond
+                             (routed-card-record? entry) :routed-card
+                             (legacy-routed-card-record? entry) :legacy-routed-card
+                             :else nil)]
+                  (when kind
+                    (let [response (case kind
+                                     :routed-card
+                                     (str "Card " task-id
+                                          " completed through stage completion.")
+
+                                     :legacy-routed-card
+                                     (str "Legacy routed card " task-id
+                                          " completed through stage completion."))
+                          now (timestamp)
+                          headers {"id" id
+                                   "status" "done"
+                                   "body" (:body entry)
+                                   "event_source" (:event-source entry)
+                                   "event_kind" (:event-kind entry)
+                                   "reply_policy" (:reply-policy entry)
+                                   "task_id" task-id
+                                   "task_name" (:task-name identity)
+                                   "card_id" task-id
+                                   "response" response
+                                   "created_at" (:created_at entry)
+                                   "updated_at" now}
+                          _ (fs/create-dirs (fs/parent dest))
+                          tmp (fs/create-temp-file
+                               {:dir (fs/parent dest)
+                                :prefix ".completed-routed-card."})]
+                      (spit (str tmp) (render-request headers))
+                      (fs/move tmp dest {:replace-existing true :atomic-move true})
+                      (fs/delete-if-exists src)
+                      {:id id
+                       :status "done"
+                       :kind kind
+                       :response response
+                       :replayed false})))))))))))
 
 (defn find-typed-clarification [root id]
   (when (valid-clarification-id? id)
@@ -1043,6 +1241,9 @@
         entry (when src (request-entry src))
         _ (when-not (= :operator-request (:event-type entry))
             (exit! 1 (str "Request is not an answerable operator request: " id)))
+        _ (when (legacy-routed-card-record? entry)
+            (exit! 1
+                   (str "Routed-card work requests require no answer: " id)))
         text (str/trim (slurp (str answer-file)))
         route-candidates (pending-route-proposal-candidates root text)
         invited-candidates (pending-approval-invitation-candidates root text)

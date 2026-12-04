@@ -20,11 +20,10 @@
        "  agent-runner.bb --root <project> --stop-agent\n\n"
        "--stop closes the relay and the agent session; --stop-agent closes only\n"
        "the agent session.\n\n"
-       "The relay owns one persistent tmux session, swarmforge-agent. Phone\n"
-       "requests are pasted into that session with an Answer with instruction;\n"
-       "the agent writes ./tmp/answer.txt and answers through the dashboard\n"
-       "tool. forge-attach opens the same session. The agent must end every\n"
-       "turn with <<AGENT READY>>.\n\n"
+       "The relay owns one persistent tmux session, swarmforge-agent. Operator\n"
+       "conversations are pasted with an Answer with instruction; routed cards\n"
+       "and stage events are no-reply system work messages. forge-attach opens\n"
+       "the same session. The agent must end every turn with <<AGENT READY>>.\n\n"
        "A request is pasted once. If its agent goes idle without answering, the\n"
        "relay sends a short continuation nudge by request id after the idle\n"
        "interval, rather than repasting the original task."))
@@ -197,16 +196,27 @@
                         [key value]))
         file-id (str/replace (fs/file-name file) #"\.request$" "")
         event (pack-dashboard-request/request-event-classification entries)
-        task-id (or (not-empty (get entries "task_id"))
-                    (some-> (re-find #"(?m)^Task ID:\s*(\S+)\s*$"
-                                     (or body ""))
-                            second))]
+        routed-identity
+        (pack-dashboard-request/routed-body-identity (or body ""))
+        task-id (or (pack-dashboard-request/safe-task-id
+                     (get entries "task_id"))
+                    (pack-dashboard-request/safe-task-id
+                     (:task-id routed-identity)))
+        card-id (or (pack-dashboard-request/safe-task-id
+                     (get entries "card_id"))
+                    task-id)
+        task-name (or (pack-dashboard-request/safe-task-name
+                       (get entries "task_name"))
+                      (pack-dashboard-request/safe-task-name
+                       (:task-name routed-identity)))]
     (cond-> {:id (or (get entries "id") file-id)
              :header-id (get entries "id")
              :request-file-id file-id
              :status (get entries "status")
              :body (or body "")
              :task_id task-id
+             :card_id card-id
+             :task_name task-name
              :event-type (:type event)
              :event-source (:event-source event)
              :event-kind (:event-kind event)
@@ -568,7 +578,14 @@
 
 (defn request-delivery-kind [root request]
   (case (:event-type request)
-    :operator-request :operator-request
+    :operator-request
+    (if (pack-dashboard-request/legacy-routed-card-record? request)
+      :routed-card
+      :operator-request)
+    :routed-card
+    (if (pack-dashboard-request/routed-card-record? request)
+      :routed-card
+      :invalid-event)
     :stage-completion
     (if (valid-stage-completion-request? root request)
       :stage-completion
@@ -580,6 +597,7 @@
         by-kind (group-by #(request-delivery-kind root %) requests)]
     (or (first (:invalid-event by-kind))
         (first (:stage-completion by-kind))
+        (first (:routed-card by-kind))
         (first (:operator-request by-kind))
         (first requests))))
 
@@ -915,8 +933,13 @@
             (throw (ex-info "Invalid typed request event"
                             {:request-id id
                              :event-error (:event-error request)})))
-        text (if (= :stage-completion kind)
+        text (case kind
+               :stage-completion
                (stage-completion-message request)
+
+               :routed-card
+               (str "[system " id "] " (:body request))
+
                (str "[phone " id "] " (:body request) "\n\n"
                     "Answer with: "
                     (fs/path root "swarmforge" "scripts" "pack_dashboard_request.sh")
@@ -1062,20 +1085,28 @@
    (fs/path root ".swarmforge" "dashboard" "requests" "done"
             (str id ".request"))))
 
-(defn continuation-text [root id]
-  (str "[phone " id "] Continuation nudge. The routed card is still open. "
-       "Continue from the current card, task note and stage state; do not "
-       "restart completed work. If blocked, use the typed project-chat "
-       "clarification command: "
-       (fs/path root "swarmforge" "scripts" "pack_dashboard_request.sh")
-       " clarify-chat <clarification-id> <question-file>. "
-       "When finished, answer with: "
-       (fs/path root "swarmforge" "scripts" "pack_dashboard_request.sh")
-       " answer " id " ./tmp/answer.txt. Write only the operator-facing "
-       "answer to ./tmp/answer.txt."))
+(defn continuation-text [root request]
+  (let [id (:id request)
+        routed? (= :routed-card (request-delivery-kind root request))
+        prefix (if routed? "[system " "[phone ")
+        guidance
+        (str " Continue from the current card, task note and stage state; do "
+             "not restart completed work. If blocked, use the typed "
+             "project-chat clarification command: "
+             (fs/path root "swarmforge" "scripts" "pack_dashboard_request.sh")
+             " clarify-chat <clarification-id> <question-file>.")]
+    (str prefix id "] Continuation nudge. The routed card is still open."
+         guidance
+         (when-not routed?
+           (str " When finished, answer with: "
+                (fs/path root "swarmforge" "scripts"
+                         "pack_dashboard_request.sh")
+                " answer " id " ./tmp/answer.txt. Write only the "
+                "operator-facing answer to ./tmp/answer.txt.")))))
 
-(defn send-continuation! [root id]
-  (let [text (continuation-text root id)]
+(defn send-continuation! [root request]
+  (let [id (:id request)
+        text (continuation-text root request)]
     (tmux root "set-buffer" "-b" "agent-nudge" text)
     (tmux root "paste-buffer" "-d" "-p" "-b" "agent-nudge"
           "-t" session-name)
@@ -1109,7 +1140,7 @@
            (>= (- now last-nudge) cooldown-ms))
       (do
         (println "nudging delivered request after inactivity:" id)
-        (send-continuation! root id)
+            (send-continuation! root request)
         (write-delivery-state! root id
                                (assoc state
                                       :last-activity-at (System/currentTimeMillis)

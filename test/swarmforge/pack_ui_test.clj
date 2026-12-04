@@ -3007,7 +3007,7 @@
 (deftest operator-chat-producers-write-fixed-request-event-metadata
   (let [root (tmp-dir)
         app-id "req-app-typed"
-        promoted-id "req-promote-typed"]
+        promoted-id "req-promote-task-promoted"]
     (setup-pack! root)
     (web/write-chat-request!
      root "Operator message from the app"
@@ -3015,13 +3015,24 @@
       :source "app.lieutenant-chat"})
     ((requiring-resolve 'pack-board/ensure-promotion-request!)
      root promoted-id "promoted-card" "task-promoted" "Promoted card body")
-    (doseq [id [app-id promoted-id]]
-      (let [file (fs/path root ".swarmforge" "dashboard" "requests"
-                          "pending" (str id ".request"))
-            stored (slurp (str file))]
-        (is (str/includes? stored "event_source: operator\n"))
-        (is (str/includes? stored "event_kind: operator-request\n"))
-        (is (str/includes? stored "reply_policy: required\n"))))))
+    (let [app-file (fs/path root ".swarmforge" "dashboard" "requests"
+                            "pending" (str app-id ".request"))
+          routed-file (fs/path root ".swarmforge" "dashboard" "requests"
+                               "pending" (str promoted-id ".request"))
+          app (slurp (str app-file))
+          routed (slurp (str routed-file))
+          rows (into {} (map (juxt :id identity) (:chat (web-state root))))]
+      (is (str/includes? app "event_source: operator\n"))
+      (is (str/includes? app "event_kind: operator-request\n"))
+      (is (str/includes? app "reply_policy: required\n"))
+      (is (str/includes? routed "event_source: operator\n"))
+      (is (str/includes? routed "event_kind: routed-card\n"))
+      (is (str/includes? routed "reply_policy: none\n"))
+      (is (str/includes? routed "task_id: task-promoted\n"))
+      (is (str/includes? routed "task_name: promoted-card\n"))
+      (is (str/includes? routed "card_id: task-promoted\n"))
+      (is (= "routed-card" (:event_kind (get rows promoted-id))))
+      (is (= "task-promoted" (:task_id (get rows promoted-id)))))))
 
 (deftest project-chat-clarification-creates-a-typed-idempotent-turn
   ;; Given a project-agent question in Markdown

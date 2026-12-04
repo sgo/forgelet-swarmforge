@@ -1454,8 +1454,19 @@
         (is (= "queued" (first (str/split-lines (:out lanes))))))
 
       (let [requests (fs/path project ".swarmforge" "dashboard" "requests" "pending")
-            bodies (mapv #(slurp (str %)) (fs/list-dir requests))]
+            bodies (mapv #(slurp (str %)) (fs/list-dir requests))
+            task-id (-> (slurp (str (fs/path project ".swarmforge" "board"
+                                           "tasks.tsv")))
+                        str/split-lines
+                        first
+                        (#(str/split % #"\t" -1))
+                        (nth 4))]
         (is (= 1 (count bodies)))
+        (is (str/includes? (first bodies) "event_source: operator\n"))
+        (is (str/includes? (first bodies) "event_kind: routed-card\n"))
+        (is (str/includes? (first bodies) "reply_policy: none\n"))
+        (is (str/includes? (first bodies) (str "task_id: " task-id "\n")))
+        (is (str/includes? (first bodies) (str "card_id: " task-id "\n")))
         (is (str/includes? (first bodies) "New routed card: routed-card"))
         (is (str/includes? (first bodies) "Do the routed work.")))
       (is (empty?

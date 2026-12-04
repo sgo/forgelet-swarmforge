@@ -9,6 +9,7 @@
            [java.nio.file OpenOption StandardOpenOption]))
 
 (load-file (str (fs/path (fs/parent *file*) "stage_jobs.bb")))
+(load-file (str (fs/path (fs/parent *file*) "pack_dashboard_request.bb")))
 
 (def usage-text
   (str "Usage:\n"
@@ -536,20 +537,8 @@
   (str "req-promote-" (str/replace (str task-id) #"[^0-9A-Za-z._-]" "_")))
 
 (defn ensure-promotion-request! [root request-id name task-id text]
-  (when-not (request-present? root request-id)
-    (atomic-spit!
-     (request-file root request-id)
-     (str "id: " request-id "\n"
-          "status: pending\n"
-          "event_source: operator\n"
-          "event_kind: operator-request\n"
-          "reply_policy: required\n"
-          "created_at: " (timestamp) "\n"
-          "\n"
-          "New routed card: " name "\n"
-          "Task ID: " task-id "\n\n"
-          (or text "")
-          (when-not (str/ends-with? (or text "") "\n") "\n")))))
+  (pack-dashboard-request/create-routed-card!
+   root request-id name task-id text))
 
 (defn route! [opts]
   (let [root (resolve-root opts)

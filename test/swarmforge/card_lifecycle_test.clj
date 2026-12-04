@@ -1138,9 +1138,15 @@
                        "--once" "--no-serve"
                        "--agent-command" fake-agent-command)]
         (is (zero? (:exit run)) (:err run)))
-      (is (empty? (request-files root)))
-      (is (fs/regular-file?
-           (fs/path root ".swarmforge/dashboard/requests/done/req-promote-task-next.request")))
+      (is (= ["req-promote-task-next.request"]
+             (mapv fs/file-name (request-files root)))
+          "a routed card needs no separate answer before its card completes")
+      (is (str/includes?
+           (slurp (str (first (request-files root))))
+           "event_kind: routed-card\n"))
+      (is (not (fs/exists?
+                (fs/path root ".swarmforge/dashboard/requests/done"
+                         "req-promote-task-next.request"))))
       (finally
         (sh/sh "tmux" "-S" (str (fs/path root ".swarmforge/agent-tmux.sock"))
                "kill-server")
@@ -1199,6 +1205,54 @@
             (is (not (str/blank? (str (:err refused) (:out refused)))) label))
           (finally
             (fs/delete-tree root)))))))
+
+(deftest stage-completion-closes-routed-card-requests-and-promotes-the-next-card
+  (let [root (stage-ready-queued-project)
+        active (first (filter #(= "active" (:name %)) (rows root)))
+        next-card (first (filter #(= "queued-a" (:name %)) (rows root)))
+        active-request (fs/path root ".swarmforge" "dashboard" "requests"
+                                "pending"
+                                (str "req-promote-" (:task-id active) ".request"))
+        next-request (fs/path root ".swarmforge" "dashboard" "requests"
+                              "pending"
+                              (str "req-promote-" (:task-id next-card) ".request"))]
+    (try
+      (is (str/includes?
+           (slurp (str active-request))
+           "event_kind: routed-card\n"))
+      (let [unrelated
+            (sh/sh "bb" (str (fs/path scripts
+                                       "pack_dashboard_request.bb"))
+                   "create" "--root" (str root)
+                   "--body" "Unrelated operator conversation"
+                   "--id" "req-unrelated")]
+        (is (zero? (:exit unrelated)) (:err unrelated)))
+
+      (let [completed
+            (sh/sh "bb" (str (fs/path scripts "stage.bb"))
+                   "complete" "--root" (str root))]
+        (is (zero? (:exit completed)) (str (:err completed) (:out completed)))
+        (is (str/includes? (:out completed) "PROMOTED:queued-a:")))
+
+      (let [done (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                          (fs/file-name active-request))]
+        (is (fs/regular-file? done))
+        (is (not (fs/exists? active-request)))
+        (is (str/includes? (slurp (str done))
+                           (str "Card " (:task-id active)
+                                " completed through stage completion."))))
+
+      (is (fs/regular-file? next-request))
+      (let [next-body (slurp (str next-request))]
+        (is (str/includes? next-body "event_source: operator\n"))
+        (is (str/includes? next-body "event_kind: routed-card\n"))
+        (is (str/includes? next-body "reply_policy: none\n"))
+        (is (str/includes? next-body (str "task_id: " (:task-id next-card) "\n"))))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                    "req-unrelated.request")))
+      (finally
+        (fs/delete-tree root)))))
 
 (deftest dashboard-exposes-queued-and-one-active-card
   (let [root (tmp-project)]
