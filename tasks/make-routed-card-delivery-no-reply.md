@@ -79,9 +79,24 @@ work delivery rather than an operator conversation.
 - Do not remove delivery or inactivity tracking.
 - Do not weaken event-source/kind/reply-policy tuple validation.
 
+## Verification
+
+- Routed-card creation writes `operator` / `routed-card` / `none` with exact
+  `task_id`, `task_name`, `card_id`, request identity, and the original prompt.
+- Agent delivery is a `[system <request-id>]` work message with no answer-file
+  suffix; delivery state and inactivity continuation remain active.
+- Stage completion closes only the deterministic request for the completed task
+  id, writes a bounded machine response, and leaves the newly promoted request
+  pending for the next card.
+- Legacy `req-promote-*` requests and untyped promoted rows reconcile only by
+  exact task identity. Unrelated operator requests and clarifications remain
+  pending and required-reply.
+- Mixed, malformed and foreign metadata fail closed. Concurrent completion
+  closes only the matching card and leaves another card's request pending.
+- `bb test` passed with 580 tests, 5,045 assertions and all 20 dashboard
+  Playwright tests. The formal detached `code`, `clean`, and `docs` stages
+  passed on the committed tree.
+
 ## Operator acceptance
 
-After composing the shared layer and reopening an affected project in an idle
-window, route one card. Confirm the agent receives a system work prompt without
-an answer-file instruction, then complete the card and confirm its request moves
-to done and the next queued card is delivered.
+- owner: operator | environment: composed shared layer with an affected project reopened | checks: route one card, confirm the agent receives a system work prompt with no answer-file instruction, complete it, and confirm the request is done and the next queued card is delivered | status: pending
