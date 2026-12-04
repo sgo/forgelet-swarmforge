@@ -67,8 +67,26 @@ stage through the project-local helper.
 - Do not change routed-card event classification or operator chat behavior.
 - Do not manually poll around the defect as the supported completion path.
 
+## Verification
+
+- Focused creation, replay, command-boundary and handshake tests passed with 63
+  assertions. The detached lifecycle test passed with 54 assertions, and the
+  runner delivery/reconciliation tests passed with 25 assertions.
+- The successful replacement code job recorded
+  `req-stage-job-code-1796422458061-92c7438b` in both the durable job and pending
+  completion request. That request was delivered and reconciled without manual
+  status polling.
+- Blank, `"nil"` and another job's request identity all produced a failed,
+  bounded handshake and no persisted `:wake_request_id`.
+- Joined yield-ready/terminal handshakes and terminal-only fallback both
+  persisted the exact deterministic request id and produced one pending wake.
+- The detached `code` gate passed on committed tree
+  `066736f0ad6f370af19fb022bc88dd3980216388`: 582 tests, 5,083 assertions and
+  all 20 dashboard Playwright tests passed.
+- The detached `clean` gate passed on the same tree: 24 tests and 132 assertions
+  passed, with `target/coverage/lcov.info` recorded as evidence
+  (`sha256:6c70510c26e270200a8817aabfb8e95c661070c23e4c130b8f89dff6121fdbc3`).
+
 ## Operator acceptance
 
-On a disposable composed forge, launch one detached code gate, leave the agent
-at its normal end-of-turn state, and confirm exactly one completion wake arrives
-without operator prompting or manual polling.
+- owner: operator | environment: disposable composed forge with a project agent left at its normal end-of-turn state | checks: launch one detached code gate and confirm exactly one completion wake arrives without operator prompting or manual polling | status: pending
