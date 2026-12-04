@@ -352,6 +352,11 @@
     (when (zero? (:exit result))
       (str/trim (:out result)))))
 
+(defn head-commit [root]
+  (let [result (git root "rev-parse" "HEAD")]
+    (when (zero? (:exit result))
+      (str/trim (:out result)))))
+
 (defn stages-file [root]
   (or (some #(when (fs/regular-file? %) %)
             [(fs/path root "stages.edn")
@@ -2318,64 +2323,205 @@
       (check! root config state (:stage job)
               (assoc options :detach true :retry false)))))
 
-(defn complete! [root config state]
-  (let [tree (worktree-tree root)
-        head (head-tree root)
-        fingerprints (stage-fingerprints root config state)]
-    (when-let [problem (deploy-configuration-problem root config)]
-      (exit! 1 problem))
-    (when-not head
-      (exit! 1 "No HEAD commit; commit the project first"))
-    (when-not (= tree head)
-      (let [status (str/trim (:out (git root "status" "--porcelain")))]
-        (exit! 1 "The working tree is not committed:"
-               (when (seq status) status))))
-    (let [missing (->> (:stages config)
-                       (remove :optional)
-                       (remove #(recorded? state (:name %) fingerprints))
-                       (map :name)
-                       vec)]
-      (when (seq missing)
-        (exit! 1 (str "Stages not current: " (str/join ", " missing))))
-      (let [report (try
-                     (task-report root config state)
-                     (catch Exception error
-                       (exit! 1 (or (ex-message error)
-                                    "Task report is malformed"))))
-            complete-state
-            (assoc state :complete {:tree tree
-                                    :at (now)
-                                    :card (:card state)
-                                    :task_report
-                                    {:verification_recorded
-                                     (:verification_recorded report)}
-                                    :operator_acceptance report})]
-        (save-state root (:task config) complete-state)
-      (let [card (or (:card state) (fallback-card root config []))
-            pack-board-sh (fs/path root "swarmforge" "scripts" "pack_board.sh")
-            pack-board-bb (let [project-script (fs/path root "swarmforge" "scripts"
-                                                         "pack_board.bb")]
-                            (if (fs/regular-file? project-script)
-                              project-script
-                              (fs/path (fs/parent *file*) "pack_board.bb")))
-            result (when (and (single-agent? root)
-                              (some #(= (:name card) (:name %)) (board-rows root)))
-                     (if (fs/executable? pack-board-sh)
-                       (sh/sh (str pack-board-sh) "complete-promote"
-                              "--name" (:name card) "--root" (str root))
-                       (sh/sh "bb" (str pack-board-bb) "complete-promote"
-                              "--name" (:name card) "--root" (str root))))]
-        (if result
-          (do
-            (when-not (zero? (:exit result))
-              (exit! (or (:exit result) 1)
-                     (str/trim (str (:err result) (:out result)))))
-            (print (:out result)))
-          (update-board! root config card "done")))
+(defn completion-lock-file [root task]
+  (fs/path root ".swarmforge" "stages"
+           (str "." task ".complete.lock")))
+
+(defn with-completion-lock [root task f]
+  (let [lock-file (completion-lock-file root task)]
+    (fs/create-dirs (fs/parent lock-file))
+    (with-open [channel
+                (java.nio.channels.FileChannel/open
+                 lock-file
+                 (into-array java.nio.file.StandardOpenOption
+                             [java.nio.file.StandardOpenOption/CREATE
+                              java.nio.file.StandardOpenOption/WRITE]))]
+      (let [lock (.lock channel)]
+        (try
+          (f)
+          (finally
+            (.close lock)))))))
+
+(defn card-lane [root card]
+  (when card
+    (some #(when (= (:name card) (:name %)) (:lane %))
+          (board-rows root))))
+
+(defn promotion-output [output]
+  (when-not (str/blank? (or output ""))
+    (->> (str/split-lines output)
+         (filter #(some (fn [prefix] (str/starts-with? % prefix))
+                        ["PROMOTED:" "IDLE:" "WAITING_ACTIVE:"
+                         "WAITING_STAGE_JOB:"]))
+         (str/join "\n"))))
+
+(defn print-promotion-output [output]
+  (when-not (str/blank? output)
+    (println output)))
+
+(defn promote-completed-card! [root config card stored-output]
+  (cond
+    (and (= "done" (card-lane root card))
+         (not (str/blank? stored-output)))
+    (do
+      (print-promotion-output stored-output)
+      stored-output)
+
+    (= "done" (card-lane root card))
+    ""
+
+    :else
+    (let [pack-board-sh (fs/path root "swarmforge" "scripts" "pack_board.sh")
+          pack-board-bb (let [project-script (fs/path root "swarmforge" "scripts"
+                                                       "pack_board.bb")]
+                          (if (fs/regular-file? project-script)
+                            project-script
+                            (fs/path script-dir "pack_board.bb")))
+          result (when (and (single-agent? root)
+                            (some #(= (:name card) (:name %)) (board-rows root)))
+                   (if (fs/executable? pack-board-sh)
+                     (sh/sh (str pack-board-sh) "complete-promote"
+                            "--name" (:name card) "--root" (str root))
+                     (sh/sh "bb" (str pack-board-bb) "complete-promote"
+                            "--name" (:name card) "--root" (str root))))]
+      (if result
+        (do
+          (when-not (zero? (:exit result))
+            (exit! (or (:exit result) 1)
+                   (str/trim (str (:err result) (:out result)))))
+          (print (:out result))
+          (print (:err result))
+          (promotion-output (:out result)))
+        (do
+          (update-board! root config card "done")
+          "")))))
+
+(defn completion-hook-status [result]
+  (let [output (str (:out result) "\n" (:err result))]
+    (cond
+      (not (zero? (:exit result))) "failed"
+      (str/includes? output "HOOK_FAILED") "failed"
+      (str/includes? output "HOOK_IGNORED") "ignored"
+      :else "completed")))
+
+(defn run-completion-hook! [root card]
+  (let [runner (fs/path script-dir "run_hook.sh")
+        result (if (fs/executable? runner)
+                 (sh/sh (str runner) "card-complete"
+                        "--task" (:name card)
+                        "--commit" (or (head-commit root) "")
+                        "--from" "stage"
+                        "--role" (requested-role root)
+                        :dir (str root))
+                 {:exit 127 :out "" :err ""})
+        output (str (:out result) (:err result))]
+    (when (seq (:out result))
+      (print (:out result)))
+    (when (seq (:err result))
+      (binding [*out* *err*]
+        (print (:err result))))
+    (when (and (not (zero? (:exit result)))
+               (not (str/includes? output "HOOK_FAILED")))
+      (println (str "HOOK_FAILED card-complete " (:name card)
+                    " (runner exit " (:exit result) ")")))
+    (flush)
+    {:event "card-complete"
+     :status (completion-hook-status result)
+     :runner_exit (:exit result)
+     :at (now)}))
+
+(defn ensure-completion-hook! [root config state]
+  (let [hook (get-in state [:complete :hook])
+        status (:status hook)]
+    (if (contains? #{"completed" "failed" "ignored" "running"} status)
+      state
+      (let [card (:card (:complete state))
+            running (assoc-in state [:complete :hook]
+                              {:event "card-complete"
+                               :status "running"
+                               :started_at (now)})
+            _ (save-state root (:task config) running)
+            outcome (run-completion-hook! root card)]
+        (save-state root (:task config)
+                    (assoc-in running [:complete :hook] outcome))))))
+
+(defn replay-completion!
+  "Finish or report a completion already recorded for this HEAD tree. The
+  creation of the completion record is the idempotency boundary: once it exists,
+  replay may finish the board transition or a not-yet-started hook, but it never
+  reruns the hook."
+  [root config state]
+  (let [{:keys [tree card] :as complete} (:complete state)]
+    (when (and (map? complete)
+               (= tree (head-tree root)))
+      (let [promoted (promote-completed-card!
+                      root config card (:promotion_output complete))
+            _ (save-state root (:task config)
+                          (assoc-in state [:complete :promotion_output] promoted))
+            state (assoc-in state [:complete :promotion_output] promoted)
+            state (ensure-completion-hook! root config state)
+            report (:operator_acceptance complete)]
         (println (operator-acceptance-summary report))
         (doseq [line (operator-acceptance-lines report)]
           (println line))
-        (println (str "complete: " (:task config) " at tree " tree))))))
+        (println (str "complete: " (:task config) " at tree " tree))
+        true))))
+
+(defn complete-transition! [root config state]
+  (if (replay-completion! root config state)
+    nil
+    (let [tree (worktree-tree root)
+          head (head-tree root)
+          fingerprints (stage-fingerprints root config state)]
+      (when-let [problem (deploy-configuration-problem root config)]
+        (exit! 1 problem))
+      (when-not head
+        (exit! 1 "No HEAD commit; commit the project first"))
+      (when-not (= tree head)
+        (let [status (str/trim (:out (git root "status" "--porcelain")))]
+          (exit! 1 "The working tree is not committed:"
+                 (when (seq status) status))))
+      (let [missing (->> (:stages config)
+                         (remove :optional)
+                         (remove #(recorded? state (:name %) fingerprints))
+                         (map :name)
+                         vec)]
+        (when (seq missing)
+          (exit! 1 (str "Stages not current: " (str/join ", " missing))))
+        (let [report (try
+                       (task-report root config state)
+                       (catch Exception error
+                         (exit! 1 (or (ex-message error)
+                                      "Task report is malformed"))))
+              complete-state
+              (assoc state :complete {:tree tree
+                                      :at (now)
+                                      :card (:card state)
+                                      :hook {:event "card-complete"
+                                             :status "pending"
+                                             :at (now)}
+                                      :task_report
+                                      {:verification_recorded
+                                       (:verification_recorded report)}
+                                      :operator_acceptance report})]
+          (save-state root (:task config) complete-state)
+          (let [card (or (:card state) (fallback-card root config []))
+                promoted (promote-completed-card! root config card "")
+                state (assoc-in complete-state
+                                [:complete :promotion_output] promoted)
+                _ (save-state root (:task config) state)
+                state (ensure-completion-hook! root config state)]
+            (println (operator-acceptance-summary report))
+            (doseq [line (operator-acceptance-lines report)]
+              (println line))
+            (println (str "complete: " (:task config) " at tree " tree))))))))
+
+(defn complete! [root config state]
+  (with-completion-lock
+    root (:task config)
+    #(complete-transition!
+      root config
+      (hydrate-state-card root config (load-state root (:task config))))))
 
 (defn parse-args [args]
   (loop [remaining args

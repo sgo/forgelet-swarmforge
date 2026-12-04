@@ -605,6 +605,112 @@
     (run-scoped-stages! root)
     root))
 
+(defn write-stage-completion-hook! [root body]
+  (let [hook (fs/path root "swarmforge" "hooks" "card-complete.sh")]
+    (write-file hook (str "#!/bin/sh\n" body))
+    (fs/set-posix-file-permissions hook "rwxr-xr-x")
+    hook))
+
+(deftest stage-complete-runs-the-completion-hook-once-after-done
+  (let [root (operator-acceptance-fixture "None.")
+        origin (fs/create-temp-dir {:dir "/tmp" :prefix "sf-stage-origin."})
+        hook-log (fs/path root ".swarmforge" "hook-runs")
+        hook-env (fs/path root ".swarmforge" "hook-env")]
+    (try
+      (is (zero? (:exit (sh/sh "git" "init" "--bare" "-q" (str origin)))))
+      (is (zero? (:exit (sh/sh "git" "-C" (str root)
+                               "remote" "add" "origin" (str origin)))))
+      (write-stage-completion-hook!
+       root
+       (str "board_lane=$(awk -F '\\t' '$1 == ENVIRON[\"SWARMFORGE_TASK\"] { print $2 }' "
+            "\"$SWARMFORGE_PROJECT/.swarmforge/board/tasks.tsv\")\n"
+            "printf 'ran %s %s\\n' \"$SWARMFORGE_TASK\" \"$board_lane\" >> .swarmforge/hook-runs\n"
+            "env | sort > .swarmforge/hook-env\n"
+            "branch=$(git rev-parse --abbrev-ref HEAD)\n"
+            "git push origin \"$branch\"\n"))
+      (commit-change! root "add stage completion hook")
+      (let [head (str/trim (:out (sh/sh "git" "-C" (str root)
+                                         "rev-parse" "HEAD")))
+            branch (str/trim
+                    (:out (sh/sh "git" "-C" (str root)
+                                 "rev-parse" "--abbrev-ref" "HEAD")))
+            completions
+            (mapv deref
+                  [(future
+                     (run-stage-env root
+                                    {"UNRELATED_CALLER_SECRET" "must-not-reach-hook"}
+                                    "complete"))
+                   (future
+                     (run-stage-env root
+                                    {"UNRELATED_CALLER_SECRET" "must-not-reach-hook"}
+                                    "complete"))])
+            replay (run-stage root "complete")
+            environment (slurp (str hook-env))
+            canonical-root (str (fs/canonicalize root))]
+        (doseq [result completions]
+          (is (zero? (:exit result)) (str (:err result) (:out result))))
+        (is (zero? (:exit replay)) (:err replay))
+        (is (= (str "ran fixture-card done\n")
+               (slurp (str hook-log))))
+        (is (= 1 (count (str/split-lines (slurp (str hook-log))))))
+        (is (= "done" (board-lane root "fixture-card")))
+        (is (= head
+               (str/trim
+                (:out (sh/sh "git" "--git-dir" (str origin)
+                             "rev-parse" (str "refs/heads/" branch))))))
+        (is (str/includes? environment "SWARMFORGE_EVENT=card-complete\n"))
+        (is (str/includes?
+             environment
+             (str "SWARMFORGE_PROJECT=" canonical-root "\n")))
+        (is (str/includes? environment "SWARMFORGE_TASK=fixture-card\n"))
+        (is (str/includes? environment (str "SWARMFORGE_BRANCH=" branch "\n")))
+        (is (str/includes? environment (str "SWARMFORGE_COMMIT=" head "\n")))
+        (is (str/includes? environment "SWARMFORGE_FROM=stage\n"))
+        (is (str/includes? environment "SWARMFORGE_ROLE=agent\n"))
+        (is (not (str/includes? environment "UNRELATED_CALLER_SECRET")))
+        (is (= "completed" (get-in (state root) [:complete :hook :status])))
+        (is (not (str/includes? (:out replay) "--- hook card-complete")))
+        (is (not (fs/exists? (fs/path root "swarmforge/scripts/stage.sh"))))
+        (is (not (fs/exists? (fs/path root "swarmforge/scripts/stage.bb")))))
+      (finally
+        (fs/delete-tree root)
+        (fs/delete-tree origin)))))
+
+(deftest stage-complete-reports-a-failed-push-without-replaying-it
+  (let [root (operator-acceptance-fixture "None.")
+        hook-log (fs/path root ".swarmforge" "hook-runs")]
+    (try
+      (is (zero? (:exit (sh/sh "git" "-C" (str root)
+                               "remote" "add" "origin"
+                               (str (fs/path root "missing-origin.git"))))))
+      (write-stage-completion-hook!
+       root
+       (str "echo ran >> .swarmforge/hook-runs\n"
+            "branch=$(git rev-parse --abbrev-ref HEAD)\n"
+            "git push origin \"$branch\"\n"))
+      (commit-change! root "add failing stage completion hook")
+      (let [completed-at (str/trim
+                          (:out (sh/sh "git" "-C" (str root)
+                                       "rev-parse" "HEAD")))
+            failed (run-stage root "complete")
+            replay (run-stage root "complete")]
+        (is (zero? (:exit failed)) (:err failed))
+        (is (str/includes? (:out failed) "HOOK_FAILED card-complete fixture-card"))
+        (is (= "done" (board-lane root "fixture-card")))
+        (is (= "failed" (get-in (state root) [:complete :hook :status])))
+        (is (= (get-in (state root) [:complete :tree])
+               (:tree (json/parse-string
+                       (:out (run-stage root "status" "--json")) true))))
+        (is (= "ran\n" (slurp (str hook-log))))
+        (is (zero? (:exit replay)) (:err replay))
+        (is (not (str/includes? (:out replay) "--- hook card-complete")))
+        (is (= "ran\n" (slurp (str hook-log))))
+        (is (= completed-at
+               (str/trim
+                (:out (sh/sh "git" "-C" (str root) "rev-parse" "HEAD"))))))
+      (finally
+        (fs/delete-tree root)))))
+
 (defn seed-single-agent-card!
   ([root] (seed-single-agent-card! root "fixture-card"))
   ([root name]

@@ -54,7 +54,9 @@ the persistent-agent launch expose `GITHUB_PACKAGES_TOKEN`; ordinary projects re
 The project's finishing step. The tooling decides *when* it is true; the project decides
 what it means.
 
-It runs once per card, and only when all three of these hold:
+It runs once per card from both local `stage complete` and the MCP
+`stage_card_complete` transition, after completion has been recorded. It runs
+only when all three of these hold:
 
 - it is the worktree that holds **master** - the other worktrees are roles receiving work,
   not the card finishing, so a coder or cleaner mid-pipeline can never trigger it;
@@ -65,8 +67,16 @@ It runs once per card, and only when all three of these hold:
 
 It is given the project root as its working directory and these in the environment:
 `SWARMFORGE_EVENT` (`card-complete`), `SWARMFORGE_PROJECT`, `SWARMFORGE_TASK`,
-`SWARMFORGE_COMMIT`, `SWARMFORGE_FROM`, `SWARMFORGE_ROLE`, `SWARMFORGE_HOOK`. It takes no
-arguments and writes whatever it likes to stdout, which lands in the finishing role's pane.
+`SWARMFORGE_BRANCH`, `SWARMFORGE_COMMIT`, `SWARMFORGE_FROM`, `SWARMFORGE_ROLE`,
+`SWARMFORGE_HOOK`. The runner supplies only its documented context plus the basic
+process settings needed to execute commands; credentials and unrelated caller variables
+are not inherited. The hook takes no arguments and writes whatever it likes to stdout,
+which lands in the finishing role's pane.
+
+The durable stage completion record marks the hook as started before invoking it. A
+completion replay reports that recorded result again without running the hook again,
+including when the first turn was completed through MCP. A missing hook is a silent
+no-op; a present hook without its executable bit is reported as `HOOK_IGNORED`.
 
 What is expected of it: leave the tree as it found it apart from what it did; never force a
 push, so a remote that has moved on is a failure rather than work overwritten; and exit

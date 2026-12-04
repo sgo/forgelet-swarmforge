@@ -41,6 +41,14 @@
     (when (zero? (:exit result))
       (str/trim (:out result)))))
 
+(defn current-branch [root]
+  (let [result (command "git" "-C" (str root)
+                        "rev-parse" "--abbrev-ref" "HEAD")]
+    (when (zero? (:exit result))
+      (let [branch (str/trim (:out result))]
+        (when-not (= "HEAD" branch)
+          branch)))))
+
 ;; A card's finished work lands on master through the worktree that holds master
 ;; (the specifier's), so that is the only worktree where this event fires. Every
 ;; other role's merge is work arriving on its own branch, not on master.
@@ -65,13 +73,17 @@
 
 (defn run-hook! [root event task commit from role]
   (let [hook (fs/path root "swarmforge" "hooks" (str event ".sh"))
-        env {"SWARMFORGE_EVENT" event
-             "SWARMFORGE_PROJECT" root
-             "SWARMFORGE_TASK" (or task "")
-             "SWARMFORGE_COMMIT" (or commit "")
-             "SWARMFORGE_FROM" (or from "")
-             "SWARMFORGE_ROLE" (or role "")
-             "SWARMFORGE_HOOK" (str hook)}]
+        env (merge
+             (select-keys (System/getenv)
+                          ["HOME" "PATH" "LANG" "LC_ALL" "TMPDIR" "TZ"])
+             {"SWARMFORGE_EVENT" event
+              "SWARMFORGE_PROJECT" root
+              "SWARMFORGE_TASK" (or task "")
+              "SWARMFORGE_BRANCH" (or (current-branch root) "")
+              "SWARMFORGE_COMMIT" (or commit "")
+              "SWARMFORGE_FROM" (or from "")
+              "SWARMFORGE_ROLE" (or role "")
+              "SWARMFORGE_HOOK" (str hook)})]
     (cond
       ;; A project that provides no hook for the event has nothing to run, and
       ;; saying so every time a card merges would only be noise.
@@ -87,7 +99,7 @@
         (flush)
         (let [proc (process/process [(str hook)]
                                     {:dir (str root)
-                                     :extra-env env
+                                     :env env
                                      :out :inherit
                                      :err :inherit})
               exit (:exit @proc)]

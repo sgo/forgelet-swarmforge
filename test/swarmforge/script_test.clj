@@ -285,6 +285,76 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest completion-hook-receives-only-the-documented-context
+  ;; Given caller state that is unrelated to a card-complete event
+  ;; When the standard runner starts the project's hook
+  ;; Then the hook receives the event context, the branch and basic execution
+  ;; settings, but not credentials or arbitrary caller variables
+  (let [root (tmp-dir)]
+    (try
+      (init-repo! root)
+      (write-board-row! root "HTW" "done")
+      (write-completion-hook!
+       root
+       (str "env | sort > .swarmforge/hook-env\n"
+            "git rev-parse --abbrev-ref HEAD > .swarmforge/board-branch\n"))
+      (let [branch (str/trim
+                    (:out (run {:dir root} "git" "rev-parse" "--abbrev-ref" "HEAD")))
+            result (run {:dir root
+                         :env {"UNRELATED_CALLER_SECRET" "must-not-reach-hook"
+                               "GH_TOKEN" "must-not-reach-hook"}}
+                        (script "run_hook.sh") "card-complete"
+                        "--task" "HTW" "--from" "stage"
+                        "--commit" "abc123" "--role" "agent")
+            environment (slurp (str (fs/path root ".swarmforge/hook-env")))
+            canonical-root (str (fs/canonicalize root))]
+        (is (zero? (:exit result)) (:err result))
+        (is (str/includes? environment "SWARMFORGE_EVENT=card-complete\n"))
+        (is (str/includes?
+             environment
+             (str "SWARMFORGE_PROJECT=" canonical-root "\n")))
+        (is (str/includes? environment "SWARMFORGE_TASK=HTW\n"))
+        (is (str/includes? environment (str "SWARMFORGE_BRANCH=" branch "\n")))
+        (is (str/includes? environment "SWARMFORGE_COMMIT=abc123\n"))
+        (is (str/includes? environment "SWARMFORGE_FROM=stage\n"))
+        (is (str/includes? environment "SWARMFORGE_ROLE=agent\n"))
+        (is (str/includes?
+             environment
+             (str "SWARMFORGE_HOOK="
+                  (fs/path canonical-root "swarmforge/hooks/card-complete.sh")
+                  "\n")))
+        (is (not (str/includes? environment "UNRELATED_CALLER_SECRET")))
+        (is (not (str/includes? environment "GH_TOKEN")))
+        (is (= branch
+               (str/trim
+                (slurp (str (fs/path root ".swarmforge/board-branch")))))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest completion-hook-missing-and-non-executable-are-safe
+  (let [root (tmp-dir)]
+    (try
+      (init-repo! root)
+      (write-board-row! root "HTW" "done")
+      (let [missing (run {:dir root} (script "run_hook.sh")
+                         "card-complete" "--task" "HTW")]
+        (is (zero? (:exit missing)) (:err missing))
+        (is (str/blank? (:out missing)))
+        (is (str/blank? (:err missing))))
+      (let [hook (fs/path root "swarmforge/hooks/card-complete.sh")]
+        (write-file hook "#!/bin/sh\necho ran > .swarmforge/hook-ran\n")
+        (run {:dir root} "chmod" "-x" (str hook))
+        (let [ignored (run {:dir root} (script "run_hook.sh")
+                           "card-complete" "--task" "HTW")]
+          (is (zero? (:exit ignored)) (:err ignored))
+          (is (str/includes? (:out ignored)
+                             (str "HOOK_IGNORED card-complete: "
+                                  (fs/canonicalize hook)
+                                  " is not executable")))
+          (is (not (fs/exists? (fs/path root ".swarmforge/hook-ran"))))))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest completion-hook-waits-for-the-board-to-call-the-card-done
   ;; Given the same project with the card still in a role's lane
   ;; When the tooling runs the event for it
@@ -299,6 +369,29 @@
         (is (zero? (:exit result)) (:err result))
         (is (str/includes? (:out result) "HOOK_DEFERRED card-complete HTW (card lane: coder)"))
         (is (not (fs/exists? (fs/path root ".swarmforge/hook-ran")))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest completion-hook-does-not-run-from-a-role-worktree
+  (let [root (tmp-dir)
+        worktree (fs/path root ".worktrees" "coder")]
+    (try
+      (init-repo! root)
+      (write-board-row! root "HTW" "done")
+      (write-completion-hook!
+       root
+       "echo ran > .swarmforge/hook-ran\n")
+      (run {:dir root} "git" "add" ".")
+      (run {:dir root} "git" "commit" "-q" "-m" "completion hook")
+      (run {:dir root} "git" "worktree" "add" "-q" "-b" "coder"
+           (str worktree) "HEAD")
+      (let [result (run {:dir worktree} (script "run_hook.sh")
+                        "card-complete" "--task" "HTW" "--from" "agent")]
+        (is (zero? (:exit result)) (:err result))
+        (is (str/blank? (:out result)))
+        (is (str/blank? (:err result)))
+        (is (not (fs/exists?
+                  (fs/path root ".swarmforge" "hook-ran")))))
       (finally
         (fs/delete-tree root)))))
 

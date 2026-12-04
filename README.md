@@ -437,6 +437,9 @@ Single-agent cards use one active lane at a time. The first approved card enters
 dashboard request. `stage complete` is the promotion boundary: it marks the
 finished card done, promotes the oldest queued card to `spec`, and creates
 exactly one request for it. The dashboard shows `queued` before the gate lanes.
+After the completed row is `done`, local and MCP card completion run the project's
+`swarmforge/hooks/card-complete.sh` through the shared hook runner. The durable
+completion record prevents a replay from running that hook twice.
 
 A queued card's note lives only in ignored
 `.swarmforge/board/<card>.txt`; it does not create `tasks/<card>.md`. Promotion
