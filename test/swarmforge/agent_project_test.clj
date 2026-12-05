@@ -19,7 +19,7 @@
 (defn seed-active-board-card! [project]
   (write-file
    (fs/path project ".swarmforge" "board" "tasks.tsv")
-   "agent\tspec\t2026-11-07T00:00:00Z\t2026-11-07T00:00:00Z\tagent\t0\n"))
+   "active-card\tspec\t2026-11-07T00:00:00Z\t2026-11-07T00:00:00Z\tactive-task\t0\n"))
 
 (defn delete-tree! [path]
   (loop [attempt 0]
@@ -416,8 +416,8 @@
         (write-file (fs/path project "tasks" "generic.md")
                     "# generic\n\n## Operator-observed problem\n\nChoose a language.\n")
         (write-file (fs/path project ".swarmforge/board/tasks.tsv")
-                    (str name "\tspec\t2026-11-27T00:00:00Z\t"
-                         "2026-11-27T00:00:00Z\t" name "\t0\n"))
+                    (str "generic-card\tspec\t2026-11-27T00:00:00Z\t"
+                         "2026-11-27T00:00:00Z\tgeneric-task\t0\n"))
         (is (zero? (:exit
                     (run-stage project "propose" "spec"
                                "features/*.feature" "tasks/*.md"))))
@@ -518,8 +518,8 @@
         (write-file (fs/path project "tasks" "first.md")
                     "# first\n\n## Operator-observed problem\n\nChoose a language.\n")
         (write-file (fs/path project ".swarmforge/board/tasks.tsv")
-                    (str name "\tspec\t2026-11-27T00:00:00Z\t"
-                         "2026-11-27T00:00:00Z\t" name "\t0\n"))
+                    (str "first-card\tspec\t2026-11-27T00:00:00Z\t"
+                         "2026-11-27T00:00:00Z\tfirst-task\t0\n"))
         (is (zero? (:exit
                     (run-stage project "propose" "spec"
                                "features/*.feature" "tasks/*.md"))))
@@ -1285,6 +1285,7 @@
                     (apply run repo-root composer
                            (concat ["--forge" (str forge)] profile-args [name])))))
         (seed-local-stage-helpers! forge project)
+        (seed-active-board-card! project)
         (let [stages-file (fs/path project "stages.edn")
               config (edn/read-string (slurp (str stages-file)))
               harden (some #(when (= "harden" (:name %)) %)
@@ -1403,7 +1404,7 @@
        (fs/path project "scripts" "run-qa-agent.sh") "rwxr-xr-x")
       (write-file (fs/path project "qa" "e2e.edn")
                   (pr-str {:cards
-                           {"agent"
+                           {"active-card"
                             {:procedure "qa/agent.md"
                              :script "scripts/run-qa-agent.sh"
                              :required-inputs ["E2E_SECRET"]}}}))

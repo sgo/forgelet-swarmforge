@@ -540,47 +540,45 @@
   (fs/regular-file? (fs/path root ".swarmforge" "single-agent")))
 
 (defn select-card [root config state files]
-  (if (single-agent? root)
-    (active-card! root config)
-    (let [active (->> (board-rows root)
-                      (remove #(contains? #{"done" "queued"} (:lane %)))
-                      vec)
-          project-name (:task config)
-          routed (remove #(= project-name (:name %)) active)
-          display (card-name root config files)
-          by-display (some #(when (= display (:name %)) routed) routed)
-          state-card (:card state)
-          state-card (some #(when (= (:name state-card) (:name %)) %) active)
-          card (cond
-                 (and state-card (not= project-name (:name state-card)))
-                 state-card
+  (let [active (->> (board-rows root)
+                    (remove #(contains? #{"done" "queued"} (:lane %)))
+                    vec)
+        project-name (:task config)
+        routed (remove #(= project-name (:name %)) active)
+        display (card-name root config files)
+        by-display (some #(when (= display (:name %)) routed) routed)
+        state-card (:card state)
+        state-card (some #(when (= (:name state-card) (:name %)) %) active)
+        card (cond
+               (and state-card (not= project-name (:name state-card)))
+               state-card
 
-                 by-display
-                 by-display
+               by-display
+               by-display
 
-                 (= 1 (count routed))
-                 (first routed)
+               (= 1 (count routed))
+               (first routed)
 
-                 state-card
-                 state-card
+               state-card
+               state-card
 
-                 (empty? active)
-                 (fallback-card root config files)
+               (empty? active)
+               (fallback-card root config files)
 
-                 (= 1 (count active))
-                 (first active)
+               (= 1 (count active))
+               (first active)
 
-                 :else
-                 (exit! 1 (str "More than one active card: "
-                               (str/join ", " (map :name active))
-                               ". Name the card in the task note or close the others first.")))
-          card (if (map? card) card (first card))]
-      (when-not (map? card)
-        (exit! 1 (str "Could not select the routed board card from: "
-                      (str/join ", " (map :name active)))))
-      (let [selected (assoc card :display (or (:display card) (:name card)))]
-        (swap! *outcome-context* assoc :card (outcome-card selected))
-        selected))))
+               :else
+               (exit! 1 (str "More than one active card: "
+                             (str/join ", " (map :name active))
+                             ". Name the card in the task note or close the others first.")))
+        card (if (map? card) card (first card))]
+    (when-not (map? card)
+      (exit! 1 (str "Could not select the routed board card from: "
+                    (str/join ", " (map :name active)))))
+    (let [selected (assoc card :display (or (:display card) (:name card)))]
+      (swap! *outcome-context* assoc :card (outcome-card selected))
+      selected)))
 
 (defn bind-active-card! [root config state]
   (if (single-agent? root)

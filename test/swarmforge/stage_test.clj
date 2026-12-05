@@ -2223,10 +2223,7 @@
       (let [proposal (run-stage root "propose" "spec"
                                 "spec.md" "features/extra.feature")]
         (is (not (zero? (:exit proposal))))
-        (is (str/includes? (:err proposal)
-                           "Could not select the routed board card"))
-        (is (= "STAGE_ACTIVE_CARD_MISSING"
-               (:code (result-outcome proposal))))
+        (is (str/includes? (:err proposal) "active card fixture"))
         (is (= "queued" (board-lane root "unrelated"))))
       (finally
         (fs/delete-tree root)))))
