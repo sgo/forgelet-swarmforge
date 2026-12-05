@@ -73,6 +73,7 @@ lifecycle purposes but must not starve later operator requests.
 
 ## Operator acceptance
 
-After deployment and project restart, the already-recorded `continue` response
-for `game-components` reaches the project agent without being resent, while the
-active routed card and its request remain intact.
+- owner: operator | environment: active Forgelet forge after composition and
+  project restart | checks: the already-recorded `continue` response for
+  `game-components` reaches the project agent without being resent, while the
+  active routed card and its request remain intact | status: pending
