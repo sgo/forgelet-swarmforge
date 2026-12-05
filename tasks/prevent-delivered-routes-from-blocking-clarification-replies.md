@@ -56,6 +56,21 @@ lifecycle purposes but must not starve later operator requests.
 - Do not drop routed-card request evidence or weaken clarification answer
   authority.
 
+## Verification
+
+- `bb test` passed in detached code stage
+  `stage-job-code-1796484411935-354985f5`.
+- `bb crap` passed with 24 tests and 132 assertions; the coverage gate recorded
+  `target/coverage/lcov.info`.
+- `scripts/check-documentation.sh` passed with 3 documents, 5 sections and 0
+  executable examples.
+- Focused runner tests prove undelivered routed cards precede clarification
+  replies, confirmed routed deliveries yield to them exactly once, and
+  interrupted routed delivery remains retryable.
+- A composed-project restart test proves the routed event and clarification
+  response are not redelivered after runner and project-session restart, while
+  the routed request remains pending and the board is unchanged.
+
 ## Operator acceptance
 
 After deployment and project restart, the already-recorded `continue` response
