@@ -74,9 +74,9 @@
    ["failed" "Use one of the stage names returned by stage list."]
    "STAGE_BLOCKED"
    ["blocked" "Run or reconcile the named prerequisite stages in order."]
-   "STAGE_CARD_MISSING"
+   "STAGE_ACTIVE_CARD_MISSING"
    ["failed" "Route or restore exactly one active board card for this project."]
-   "STAGE_CARD_AMBIGUOUS"
+   "STAGE_ACTIVE_CARD_AMBIGUOUS"
    ["failed" "Close or queue extra cards so exactly one active card remains."]
    "STAGE_CARD_INVALID"
    ["failed" "Repair the active card row and task_id, then retry."]
@@ -150,8 +150,8 @@
         (str/includes? message "Invalid spec approval mode")) "STAGE_CONFIG_INVALID"
     (str/includes? message "Unknown stage:") "STAGE_UNKNOWN"
     (str/includes? message "is blocked by:") "STAGE_BLOCKED"
-    (str/includes? message "More than one active card") "STAGE_CARD_AMBIGUOUS"
-    (str/includes? message "Could not select the routed board card") "STAGE_CARD_MISSING"
+    (str/includes? message "More than one active card") "STAGE_ACTIVE_CARD_AMBIGUOUS"
+    (str/includes? message "Could not select the routed board card") "STAGE_ACTIVE_CARD_MISSING"
     (str/includes? message "active card") "STAGE_CARD_INVALID"
     (str/includes? message "already pending") "STAGE_SPEC_PENDING"
     (or (str/includes? message "No current approved proposal")
@@ -424,6 +424,30 @@
            vec)
       [])))
 
+(defn active-board-rows [root config]
+  (->> (board-rows root)
+       (remove #(contains? #{"done" "queued"} (:lane %)))
+       (remove #(= (:task config) (:name %)))
+       vec))
+
+(defn active-card! [root config]
+  (let [active (active-board-rows root config)]
+    (when (empty? active)
+      (exit! 1 "Could not select the routed board card: no active cards"))
+    (when (> (count active) 1)
+      (exit! 1 (str "More than one active card: "
+                    (->> active
+                         (map :name)
+                         distinct
+                         sort
+                         (map #(bounded-outcome-text % 80))
+                         (str/join ", ")))))
+    (let [card (assoc (first active)
+                      :display (or (:display (first active))
+                                   (:name (first active))))]
+      (swap! *outcome-context* assoc :card (outcome-card card))
+      card)))
+
 (defn update-board! [root config card lane]
   (let [name (:name card)
         card-id (or (:id card) name)
@@ -512,46 +536,56 @@
      :display display
      :lane "agent"}))
 
+(defn single-agent? [root]
+  (fs/regular-file? (fs/path root ".swarmforge" "single-agent")))
+
 (defn select-card [root config state files]
-  (let [active (->> (board-rows root)
-                    (remove #(contains? #{"done" "queued"} (:lane %)))
-                    vec)
-        project-name (:task config)
-        routed (remove #(= project-name (:name %)) active)
-        display (card-name root config files)
-        by-display (some #(when (= display (:name %)) routed) routed)
-        state-card (:card state)
-        state-card (some #(when (= (:name state-card) (:name %)) %) active)
-        card (cond
-               (and state-card (not= project-name (:name state-card)))
-               state-card
+  (if (single-agent? root)
+    (active-card! root config)
+    (let [active (->> (board-rows root)
+                      (remove #(contains? #{"done" "queued"} (:lane %)))
+                      vec)
+          project-name (:task config)
+          routed (remove #(= project-name (:name %)) active)
+          display (card-name root config files)
+          by-display (some #(when (= display (:name %)) routed) routed)
+          state-card (:card state)
+          state-card (some #(when (= (:name state-card) (:name %)) %) active)
+          card (cond
+                 (and state-card (not= project-name (:name state-card)))
+                 state-card
 
-               by-display
-               by-display
+                 by-display
+                 by-display
 
-               (= 1 (count routed))
-               (first routed)
+                 (= 1 (count routed))
+                 (first routed)
 
-               state-card
-               state-card
+                 state-card
+                 state-card
 
-               (empty? active)
-               (fallback-card root config files)
+                 (empty? active)
+                 (fallback-card root config files)
 
-               (= 1 (count active))
-               (first active)
+                 (= 1 (count active))
+                 (first active)
 
-               :else
-               (exit! 1 (str "More than one active card: "
-                             (str/join ", " (map :name active))
-                             ". Name the card in the task note or close the others first.")))
+                 :else
+                 (exit! 1 (str "More than one active card: "
+                               (str/join ", " (map :name active))
+                               ". Name the card in the task note or close the others first.")))
           card (if (map? card) card (first card))]
-    (when-not (map? card)
-      (exit! 1 (str "Could not select the routed board card from: "
-                    (str/join ", " (map :name active)))))
-    (let [selected (assoc card :display (or (:display card) (:name card)))]
-      (swap! *outcome-context* assoc :card (outcome-card selected))
-      selected)))
+      (when-not (map? card)
+        (exit! 1 (str "Could not select the routed board card from: "
+                      (str/join ", " (map :name active)))))
+      (let [selected (assoc card :display (or (:display card) (:name card)))]
+        (swap! *outcome-context* assoc :card (outcome-card selected))
+        selected))))
+
+(defn bind-active-card! [root config state]
+  (if (single-agent? root)
+    (assoc state :card (active-card! root config))
+    state))
 
 (defn hydrate-state-card [root config state]
   (if (:card state)
@@ -573,9 +607,6 @@
                (and (= :approved (:status proposal))
                     (= (:id card) (:id (:card proposal)))))
              (vals (:proposals state)))))
-
-(defn single-agent? [root]
-  (fs/regular-file? (fs/path root ".swarmforge" "single-agent")))
 
 (defn owning-forge [root]
   (let [projects-dir (fs/parent (fs/canonicalize (fs/absolutize root)))]
@@ -1096,6 +1127,9 @@
                  :job-id id
                  :tree tree
                  :started-at (now)}]
+    ;; The card binding is durable before the job exists, so a crash cannot
+    ;; leave a job whose owning card differs from stage state.
+    (save-state root (:task config) (assoc state :card card))
     (stage-jobs/atomic-write-edn! (stage-jobs/job-file root id) job)
     (save-state root (:task config) (assoc state :running running))
     (when-not spec-stage?
@@ -1668,8 +1702,11 @@
                  (str "Stage cannot start while orphaned stage job "
                       (:id orphan) " is " (:status orphan)
                       "; reconcile its owning task or retire it explicitly"))
-          (let [tree (worktree-tree root)
-            blocked (blocked-by config state fingerprints name)]
+          (let [state (bind-active-card! root config state)
+                fingerprints (stage-fingerprints root config state)
+                fingerprint (get fingerprints name)
+                tree (worktree-tree root)
+                blocked (blocked-by config state fingerprints name)]
         (when (seq blocked)
           (exit! 1 (str "Stage " name " is blocked by: "
                         (str/join ", " blocked))))

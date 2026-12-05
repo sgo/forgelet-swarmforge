@@ -382,8 +382,8 @@
    ["No :stages in file" "STAGE_CONFIG_INVALID"]
    ["Unknown stage: code" "STAGE_UNKNOWN"]
    ["Stage code is blocked by: spec" "STAGE_BLOCKED"]
-   ["More than one active card: a, b" "STAGE_CARD_AMBIGUOUS"]
-   ["Could not select the routed board card" "STAGE_CARD_MISSING"]
+   ["More than one active card: a, b" "STAGE_ACTIVE_CARD_AMBIGUOUS"]
+   ["Could not select the routed board card" "STAGE_ACTIVE_CARD_MISSING"]
    ["Cannot advance spec approval: active card a is not on the board"
     "STAGE_CARD_INVALID"]
    ["No current approved proposal for the active spec bundle" "STAGE_SPEC_MISSING"]
@@ -1049,6 +1049,147 @@
       (is (not (fs/exists? (fs/path root ".swarmforge" "stages" "fixture.edn"))))
       (finally
         (fs/delete-tree root)))))
+
+(deftest non-spec-stages-bind-the-current-board-card
+  (testing "a foreground stage replaces a stale completed state card"
+    (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-stage-current-foreground."})]
+      (try
+        (detached-fixture
+         root
+         ["sh" "-c" "mkdir -p target; echo ok > target/result.txt"]
+         {:detached false})
+        (let [board (fs/path root ".swarmforge" "board" "tasks.tsv")
+              old-card {:name "old-card"
+                        :id "old-task"
+                        :display "old-card"
+                        :lane "done"}]
+          (write-file
+           board
+           (str "old-card\tdone\t2026-12-05T14:00:00Z"
+                "\t2026-12-05T14:00:00Z\told-task\t0\n"
+                "fixture-card\tspec\t2026-12-05T14:46:48Z"
+                "\t2026-12-05T14:46:48Z\tfixture-task\t0\n"))
+          (write-file
+           (fs/path root ".swarmforge" "stages" "fixture.edn")
+           (pr-str {:task "fixture"
+                    :card old-card
+                    :complete {:tree "old-tree" :card old-card}
+                    :proposals {}
+                    :stages {}}))
+          (let [result (run-stage root "check" "work")]
+            (is (zero? (:exit result)) (:err result)))
+          (is (= "done" (board-lane root "old-card")))
+          (is (= "work" (board-lane root "fixture-card")))
+          (is (= {:name "fixture-card"
+                  :id "fixture-task"
+                  :created "2026-12-05T14:46:48Z"
+                  :updated "2026-12-05T14:46:48Z"
+                  :audit "0"
+                  :lane "spec"
+                  :display "fixture-card"}
+                 (:card (state root))))
+          (is (empty? (stage-jobs/jobs root))
+              "foreground stages create no detached job"))
+        (finally
+          (delete-tree-best-effort root)))))
+
+  (testing "a detached stage records and emits the current card identity"
+    (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-stage-current-detached."})]
+      (try
+        (detached-fixture
+         root
+         ["sh" "-c" "mkdir -p target; echo ok > target/result.txt"])
+        (let [board (fs/path root ".swarmforge" "board" "tasks.tsv")
+              old-card {:name "old-card"
+                        :id "old-task"
+                        :display "old-card"
+                        :lane "done"}]
+          (write-file
+           board
+           (str "old-card\tdone\t2026-12-05T14:00:00Z"
+                "\t2026-12-05T14:00:00Z\told-task\t0\n"
+                "fixture-card\tspec\t2026-12-05T14:46:48Z"
+                "\t2026-12-05T14:46:48Z\tfixture-task\t0\n"))
+          (write-file
+           (fs/path root ".swarmforge" "stages" "fixture.edn")
+           (pr-str {:task "fixture"
+                    :card old-card
+                    :complete {:tree "old-tree" :card old-card}
+                    :proposals {}
+                    :stages {}}))
+          (let [launch (run-stage-env root (short-job-env) "check" "work")
+                id (stage-job-id-from-output launch)
+                job (stage-job root id)]
+            (is (zero? (:exit launch)) (:err launch))
+            (is (= "fixture-card" (:card job)))
+            (is (= "fixture-card" (:card_name job)))
+            (is (= "fixture-task" (:card_id job)))
+            (is (= "spec" (:requested_lane job)))
+            (is (= "fixture-card" (get-in (state root) [:card :name])))
+            (is (= "fixture-task" (get-in (state root) [:card :id])))
+            (is (= "spec" (get-in (state root) [:card :lane])))
+            (is (= "done" (board-lane root "old-card")))
+            (is (= "work" (board-lane root "fixture-card")))
+            (is (some #(and (= "yield-ready" (:event %))
+                            (= "fixture-task" (:card_id %)))
+                      (stage-jobs/events root id)))
+            (is (wait-until
+                 #(fs/regular-file? (stage-job-exit-file root id))
+                 4000))
+            (let [status (run-stage-env root (short-job-env) "status" "--json")
+                  parsed (json/parse-string (:out status) true)]
+              (is (zero? (:exit status)) (:err status))
+              (is (= "done"
+                     (get (into {} (map (juxt :name :status) (:stages parsed)))
+                          "work")))
+              (is (= "fixture-task" (get-in parsed [:card :id])))
+              (is (= "done" (board-lane root "old-card")))
+              (is (= "work" (board-lane root "fixture-card"))))))
+        (finally
+          (delete-tree-best-effort root))))))
+
+(deftest non-spec-launch-fails-closed-without-one-active-card
+  (doseq [[case-name board-text expected-code expected-message]
+          [["zero"
+            (str "fixture\tspec\t2026-12-05T14:00:00Z"
+                 "\t2026-12-05T14:00:00Z\tfixture\t0\n"
+                 "queued-card\tqueued\t2026-12-05T14:01:00Z"
+                 "\t2026-12-05T14:01:00Z\tqueued-task\t0\n"
+                 "done-card\tdone\t2026-12-05T14:02:00Z"
+                 "\t2026-12-05T14:02:00Z\tdone-task\t0\n")
+            "STAGE_ACTIVE_CARD_MISSING"
+            "Could not select the routed board card"]
+           ["ambiguous"
+            (str "fixture-card\twork\t2026-12-05T14:00:00Z"
+                 "\t2026-12-05T14:00:00Z\tfixture-task\t0\n"
+                 "second-card\tspec\t2026-12-05T14:01:00Z"
+                 "\t2026-12-05T14:01:00Z\tsecond-task\t0\n")
+            "STAGE_ACTIVE_CARD_AMBIGUOUS"
+            "More than one active card: fixture-card, second-card"]]]
+    (let [root (fs/create-temp-dir
+                {:dir "/tmp" :prefix (str "sf-stage-current-" case-name ".")})]
+      (try
+        (detached-fixture
+         root
+         ["sh" "-c" "mkdir -p target; echo ok > target/result.txt"])
+        (let [board (fs/path root ".swarmforge" "board" "tasks.tsv")
+              state-file (fs/path root ".swarmforge" "stages" "fixture.edn")]
+          (write-file board board-text)
+          (let [before (slurp (str board))
+                launch (run-stage-env root (short-job-env) "check" "work")
+                outcome (result-outcome launch)]
+            (is (not (zero? (:exit launch))))
+            (is (= expected-code (:code outcome)))
+            (is (str/includes? (str (:err launch) (:out launch))
+                               expected-message))
+            (is (= before (slurp (str board)))
+                "failed resolution does not mutate any board row")
+            (is (empty? (stage-jobs/jobs root))
+                "failed resolution creates no stage job")
+            (is (not (fs/exists? state-file))
+                "failed resolution does not persist a chosen card")))
+        (finally
+          (delete-tree-best-effort root))))))
 
 (deftest stage-completion-creation-returns-the-persisted-request-id
   (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-stage-completion-id."})
@@ -2082,7 +2223,10 @@
       (let [proposal (run-stage root "propose" "spec"
                                 "spec.md" "features/extra.feature")]
         (is (not (zero? (:exit proposal))))
-        (is (str/includes? (:err proposal) "active card fixture"))
+        (is (str/includes? (:err proposal)
+                           "Could not select the routed board card"))
+        (is (= "STAGE_ACTIVE_CARD_MISSING"
+               (:code (result-outcome proposal))))
         (is (= "queued" (board-lane root "unrelated"))))
       (finally
         (fs/delete-tree root)))))
