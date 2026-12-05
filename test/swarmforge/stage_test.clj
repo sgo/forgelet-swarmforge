@@ -202,6 +202,40 @@
     (is (zero? (:exit status)) (:err status))
     (json/parse-string (:out status) true)))
 
+(defn seed-prior-approved-spec!
+  [root old-card]
+  (let [files ["spec.md" "features/extra.feature"]
+        hash (stage-call "spec-hash" root files)]
+    (write-file
+     (fs/path root ".swarmforge" "stages" "fixture.edn")
+     (pr-str
+      {:task "fixture"
+       :card old-card
+       :complete {:tree "completed-tree" :card old-card}
+       :proposals
+       {"spec-prior"
+        {:id "spec-prior"
+         :card old-card
+         :patterns ["spec.md" "features/extra.feature"]
+         :files files
+         :file "spec.md"
+         :hash hash
+         :at "2026-12-05T15:00:00Z"
+         :status :approved
+         :approved-at "2026-12-05T15:00:00Z"
+         :approval-policy "prior approved spec"
+         :words "approve"}}
+       :stages
+       {"spec" {:tree "completed-tree"
+                :at "2026-12-05T15:00:00Z"
+                :input_hash hash
+                :evidence [{:proposal "spec-prior"
+                            :hash hash
+                            :files files}]
+                :inputs files
+                :job_id "stage-job-spec-prior"}}}))
+    hash))
+
 (defn remove-recorded-spec-stage! [root]
   (let [current (state root)
         updated (update current :stages dissoc "spec")]
@@ -976,6 +1010,85 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest sequential-automatic-spec-launches-bind-current-board-cards
+  (let [root (detached-spec-fixture)
+        old-card {:name "strict-card"
+                  :id "strict-task"
+                  :display "strict-card"
+                  :lane "done"}
+        board (fs/path root ".swarmforge" "board" "tasks.tsv")]
+    (try
+      (seed-prior-approved-spec! root old-card)
+      (write-file
+       board
+       (str "strict-card\tdone\t2026-12-05T14:59:00Z"
+            "\t2026-12-05T15:00:00Z\tstrict-task\t0\n"
+            "player-controller-card\tspec\t2026-12-05T16:00:00Z"
+            "\t2026-12-05T16:00:00Z\tplayer-controller-task\t0\n"))
+      (is (stage-call "proposal-current?"
+                      root
+                      (get-in (state root) [:proposals "spec-prior"]))
+          "the old approval still looks current by file hash alone")
+
+      (let [launch (run-stage-env root (short-job-env) "check" "spec")
+            id (stage-job-id-from-output launch)
+            job (stage-job root id)
+            current (state root)
+            new-proposal
+            (->> (:proposals current)
+                 vals
+                 (remove #(= "spec-prior" (:id %)))
+                 (sort-by :at)
+                 last)]
+        (is (zero? (:exit launch)) (:err launch))
+        (is (= "player-controller-task" (:card_id job)))
+        (is (= "player-controller-card" (:card_name job)))
+        (is (= "player-controller-task" (get-in current [:card :id])))
+        (is (= "player-controller-task" (get-in new-proposal [:card :id])))
+        (is (= (set (get-in current [:proposals "spec-prior" :files]))
+               (set (:files new-proposal))))
+        (is (= (stage-call "spec-hash" root (:files new-proposal))
+               (:hash new-proposal)))
+        (is (= :approved (get-in current [:proposals "spec-prior" :status])))
+        (is (= :approved (:status new-proposal)))
+        (is (= old-card (get-in current [:complete :card])))
+        (is (= "done" (board-lane root "strict-card")))
+        (is (= "code" (board-lane root "player-controller-card")))
+        (reconcile-spec-job! root id)
+
+        ;; A fresh process and a second current card must repeat the same
+        ;; transition rather than reusing either prior card's approval.
+        (write-file
+         board
+         (str "strict-card\tdone\t2026-12-05T14:59:00Z"
+              "\t2026-12-05T15:00:00Z\tstrict-task\t0\n"
+              "player-controller-card\tdone\t2026-12-05T16:00:00Z"
+              "\t2026-12-05T16:05:00Z\tplayer-controller-task\t0\n"
+              "second-player-card\tspec\t2026-12-05T16:06:00Z"
+              "\t2026-12-05T16:06:00Z\tsecond-player-task\t0\n"))
+        (let [restarted (run-stage-env root (short-job-env)
+                                       "check" "spec")
+              second-id (stage-job-id-from-output restarted)
+              second-job (stage-job root second-id)
+              after-second (state root)
+              latest
+              (->> (:proposals after-second)
+                   vals
+                   (sort-by :at)
+                   last)]
+          (is (zero? (:exit restarted)) (:err restarted))
+          (is (= "second-player-task" (:card_id second-job)))
+          (is (= "second-player-card" (:card_name second-job)))
+          (is (= "second-player-task" (get-in after-second [:card :id])))
+          (is (= "second-player-task" (get-in latest [:card :id])))
+          (is (= 3 (count (:proposals after-second))))
+          (is (= "done" (board-lane root "strict-card")))
+          (is (= "done" (board-lane root "player-controller-card")))
+          (is (= "code" (board-lane root "second-player-card")))
+          (reconcile-spec-job! root second-id)))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest detached-spec-launch-honors-operator-approval
   (let [{:keys [forge root]} (operator-detached-spec-fixture)]
     (try
@@ -1014,6 +1127,68 @@
                        (:stages parsed))))
           (is (= 1 (count (spec-job-files root))))
           (is (= 1 (count (:proposals (state root))))))))
+      (finally
+        (fs/delete-tree forge)))))
+
+(deftest operator-spec-approval-never-reuses-a-completed-card
+  (let [{:keys [forge root]} (operator-detached-spec-fixture)
+        old-card {:name "strict-card"
+                  :id "strict-task"
+                  :display "strict-card"
+                  :lane "done"}]
+    (try
+      (seed-prior-approved-spec! root old-card)
+      (write-file
+       (fs/path root ".swarmforge" "board" "tasks.tsv")
+       (str "strict-card\tdone\t2026-12-05T14:59:00Z"
+            "\t2026-12-05T15:00:00Z\tstrict-task\t0\n"
+            "player-controller-card\tspec\t2026-12-05T16:00:00Z"
+            "\t2026-12-05T16:00:00Z\tplayer-controller-task\t0\n"))
+
+      (let [refused (run-stage-env root (short-job-env) "check" "spec")
+            outcome (result-outcome refused)]
+        (is (not (zero? (:exit refused))))
+        (is (= "STAGE_SPEC_MISSING" (:code outcome)))
+        (is (empty? (spec-job-files root)))
+        (is (= "spec" (board-lane root "player-controller-card")))
+        (is (= :approved
+               (get-in (state root) [:proposals "spec-prior" :status]))
+            "the completed card's approval is left as historical evidence"))
+
+      (let [proposal (run-stage root "propose" "spec"
+                                "spec.md" "features/extra.feature")
+            id (->> (:proposals (state root))
+                    vals
+                    (filter #(= "player-controller-task"
+                                (get-in % [:card :id])))
+                    (sort-by :at)
+                    last
+                    :id)]
+        (is (zero? (:exit proposal)) (:err proposal))
+        (is (= "player-controller-task"
+               (get-in (state root) [:proposals id :card :id]))
+            (pr-str (:proposals (state root))))
+        (is (= :pending (get-in (state root) [:proposals id :status])))
+        (let [pending (run-stage-env root (short-job-env) "check" "spec")]
+          (is (not (zero? (:exit pending))))
+          (is (= "STAGE_SPEC_PENDING" (:code (result-outcome pending))))
+          (is (empty? (spec-job-files root))))
+        (let [approved (run-stage root "approve" id "--words" "approve")
+              launch (run-stage-env root (short-job-env) "check" "spec")
+              job-id (stage-job-id-from-output launch)
+              job (stage-job root job-id)
+              current (state root)]
+          (is (zero? (:exit approved)) (:err approved))
+          (is (zero? (:exit launch)) (:err launch))
+          (is (= "player-controller-task" (:card_id job)))
+          (is (= "player-controller-card" (:card_name job)))
+          (is (= "player-controller-task" (get-in current [:card :id])))
+          (is (= :approved
+                 (get-in current [:proposals "spec-prior" :status])))
+          (is (= :approved (get-in current [:proposals id :status])))
+          (is (= "done" (board-lane root "strict-card")))
+          (is (= "code" (board-lane root "player-controller-card")))
+          (reconcile-spec-job! root job-id)))
       (finally
         (fs/delete-tree forge)))))
 

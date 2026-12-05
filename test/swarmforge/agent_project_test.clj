@@ -2851,6 +2851,104 @@
         (stop-agent-session! project)
         (delete-tree! forge)))))
 
+(deftest composed-project-runs-two-consecutive-current-spec-launches
+  (let [forge (fixture-forge)
+        project (fs/path forge "projects" "agent")
+        shared-stage (fs/path repo-root "swarmforge" "scripts" "stage.sh")
+        job-env {"STAGE_JOB_HEARTBEAT_MS" "50"
+                 "STAGE_JOB_POLL_MS" "20"
+                 "STAGE_JOB_HEARTBEAT_STALE_MS" "500"
+                 "STAGE_JOB_LAUNCH_GRACE_MS" "1000"}
+        board (fs/path project ".swarmforge" "board" "tasks.tsv")
+        job-id-for
+        (fn [result]
+          (some-> (re-find #"stage job (stage-job-spec-[A-Za-z0-9._-]+):"
+                           (str (:out result) (:err result)))
+                  second))]
+    (try
+      (is (zero? (:exit
+                  (run repo-root composer "--forge" (str forge)
+                       "--template" "generic" "agent"))))
+      (write-file (fs/path project "features" "player-controller.feature")
+                  "Feature: player controller\n\n  Scenario: control a player\n    Given a player\n")
+      (write-file (fs/path project "tasks" "player-controller-abstraction.md")
+                  "# player-controller-abstraction\n\n## Operator-observed problem\n\nAbstract the player controller.\n")
+      (write-file board
+                  (str "strict-card\tspec\t2026-12-05T14:59:00Z"
+                       "\t2026-12-05T15:00:00Z\tstrict-task\t0\n"))
+
+      (let [initial (run-env project {}
+                             (str shared-stage)
+                             "propose" "spec"
+                             "features/*.feature" "tasks/*.md"
+                             "--root" (str project))]
+        (is (zero? (:exit initial)) (str (:err initial) (:out initial))))
+      (is (zero? (:exit (git project "add" "-A"))))
+      (let [commit (git project "commit" "-m" "spec fixture")]
+        (is (zero? (:exit commit)) (str (:err commit) (:out commit))))
+
+      (write-file board
+                  (str "strict-card\tdone\t2026-12-05T14:59:00Z"
+                       "\t2026-12-05T15:00:00Z\tstrict-task\t0\n"
+                       "player-controller-abstraction\tspec"
+                       "\t2026-12-05T16:00:00Z"
+                       "\t2026-12-05T16:00:00Z\tplayer-task\t0\n"))
+      (let [first-launch
+            (run-env project job-env
+                     (str shared-stage) "check" "spec" "--detach"
+                     "--root" (str project))
+            first-id (job-id-for first-launch)
+            first-exit (fs/path project ".swarmforge" "stage-jobs"
+                                 (str first-id ".exit.edn"))]
+        (is (zero? (:exit first-launch))
+            (str (:err first-launch) (:out first-launch)))
+        (is (string? first-id))
+        (is (wait-for-path first-exit 5000))
+        (is (= "succeeded"
+               (:status
+                (edn/read-string (slurp (str first-exit))))))
+        (is (= "player-task"
+               (:card_id
+                (edn/read-string
+                 (slurp (str (fs/path project ".swarmforge" "stage-jobs"
+                                      (str first-id ".edn"))))))))
+
+        (write-file board
+                    (str "strict-card\tdone\t2026-12-05T14:59:00Z"
+                         "\t2026-12-05T15:00:00Z\tstrict-task\t0\n"
+                         "player-controller-abstraction\tdone"
+                         "\t2026-12-05T16:00:00Z"
+                         "\t2026-12-05T16:05:00Z\tplayer-task\t0\n"
+                         "player-collision\tspec"
+                         "\t2026-12-05T16:06:00Z"
+                         "\t2026-12-05T16:06:00Z\tcollision-task\t0\n"))
+        (let [second-launch
+              (run-env project job-env
+                       (str shared-stage) "check" "spec" "--detach"
+                       "--root" (str project))
+              second-id (job-id-for second-launch)
+              second-exit (fs/path project ".swarmforge" "stage-jobs"
+                                    (str second-id ".exit.edn"))]
+          (is (zero? (:exit second-launch))
+              (str (:err second-launch) (:out second-launch)))
+          (is (string? second-id))
+          (is (wait-for-path second-exit 5000))
+          (is (= "succeeded"
+                 (:status
+                  (edn/read-string (slurp (str second-exit))))))
+          (is (= "collision-task"
+                 (:card_id
+                  (edn/read-string
+                   (slurp (str (fs/path project ".swarmforge" "stage-jobs"
+                                        (str second-id ".edn"))))))))))
+      (is (= "done" (some (fn [line]
+                             (let [[name lane] (str/split line #"\t" -1)]
+                               (when (= name "strict-card") lane)))
+                           (str/split-lines (slurp (str board))))))
+      (finally
+        (stop-agent-session! project)
+        (delete-tree! forge)))))
+
 (deftest mcp-only-allowlist-controls-existing-project-migration
   (let [forge (fixture-forge)
         project (fs/path forge "projects" "agent")

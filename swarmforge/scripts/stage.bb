@@ -1635,6 +1635,9 @@
 (defn check! [root config state name options]
   (let [stage (stage-by-name config name)
         state (reconcile-stage-jobs! root config state)
+        state (if (= "spec" name)
+                (bind-active-card! root config state)
+                state)
         current-job-id (get-in state [:running :job-id])
         current-view (when current-job-id
                        (stage-jobs/view root current-job-id))
@@ -1783,7 +1786,8 @@
   Operator mode never creates approval. Automatic mode records the same
   forge-policy approval and board transition as stage propose spec."
   [root config state]
-  (let [stage (spec-stage config)
+  (let [state (bind-active-card! root config state)
+        stage (spec-stage config)
         spec (or (:spec stage) (:file stage))
         files (spec-files root (or spec
                                   (exit! 1 "The spec stage needs :spec <file> or a vector of paths")))
