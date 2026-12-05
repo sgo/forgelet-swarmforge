@@ -568,6 +568,11 @@
 (defn pending-requests [root]
   (vec (remove #(parked-request? root %) (all-pending-requests root))))
 
+(defn delivery-confirmed? [state]
+  (and (map? state)
+       (or (some? (:delivery-submitted-at state))
+           (some? (:delivered-at state)))))
+
 (defn valid-stage-completion-request? [root request]
   (and (pack-dashboard-request/stage-completion-record? request)
        (let [job-id (pack-dashboard-request/stage-wake-job-id request)
@@ -592,8 +597,17 @@
       :invalid-event)
     :invalid-event))
 
+(defn request-delivery-eligible? [root request]
+  (not (and (= :routed-card (request-delivery-kind root request))
+            (delivery-confirmed?
+             (delivery-state root (:id request))))))
+
+(defn delivery-eligible-requests [root]
+  (filterv #(request-delivery-eligible? root %)
+           (pending-requests root)))
+
 (defn pending-request [root]
-  (let [requests (pending-requests root)
+  (let [requests (delivery-eligible-requests root)
         by-kind (group-by #(request-delivery-kind root %) requests)]
     (or (first (:invalid-event by-kind))
         (first (:stage-completion by-kind))
@@ -974,7 +988,7 @@
   (boolean (re-find collapsed-paste-pattern (or text ""))))
 
 (defn sole-pending-request? [root id]
-  (= [id] (mapv :id (pending-requests root))))
+  (= [id] (mapv :id (delivery-eligible-requests root))))
 
 (defn request-in-composer? [root id]
   (let [tail (composer-tail root)]
@@ -1179,15 +1193,18 @@
                      (or (:event-error request)
                          "metadata does not match its trusted producer"))
 
-            (and (= :stage-completion kind)
+            (and (contains? #{:routed-card :stage-completion} kind)
                  state
                  (:delivery-submit-intent-at state)
-                 (not (:delivery-submitted-at state))
+                 (not (delivery-confirmed? state))
                  (request-visible? root id))
             (do
               (mark-delivered! root request (or (visible-pane root) ""))
               (finish-stage-wake-delivery! root request)
-              (println "confirmed interrupted stage event delivery:" id))
+              (println (if (= :stage-completion kind)
+                         "confirmed interrupted stage event delivery:"
+                         "confirmed interrupted routed delivery:")
+                       id))
 
             (not (ready? root id))
             (do
@@ -1205,6 +1222,19 @@
                 (do
                   (mark-delivered! root request (or (visible-pane root) ""))
                   (finish-stage-wake-delivery! root request)
+                  (println "delivered" id))
+                (println "paste did not submit; the next pass will submit it:"
+                         id)))
+
+            (and state
+                 (= :routed-card kind)
+                 (not (delivery-confirmed? state)))
+            (do
+              (println "retrying unconfirmed routed delivery:" id)
+              (record-submission-intent! root request)
+              (if (deliver-request! root request)
+                (do
+                  (mark-delivered! root request (or (visible-pane root) ""))
                   (println "delivered" id))
                 (println "paste did not submit; the next pass will submit it:"
                          id)))

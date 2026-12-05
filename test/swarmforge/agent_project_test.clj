@@ -2188,6 +2188,109 @@
                "kill-server")
         (delete-tree! forge)))))
 
+(deftest delivered-routed-card-survives-restart-without-blocking-clarification
+  (let [forge (fixture-forge)
+        project (fs/path forge "projects" "agent")
+        task-id "card-routed-reply-persistence"
+        routed-id (str "req-promote-" task-id)
+        chat-id "req-20261205T153000000000Z"
+        clarification-id "clar-routed-reply-persistence"
+        input-log (fs/path project ".swarmforge" "agent-input.log")
+        question-file (fs/path project "tmp" "routed-clarification.md")
+        board-file (fs/path project ".swarmforge" "board" "tasks.tsv")
+        clarify-command (str (fs/path project "swarmforge" "scripts"
+                                        "pack_dashboard_request.sh"))]
+    (try
+      (is (zero? (:exit (run repo-root composer "--forge" (str forge) "agent"))))
+      (write-file board-file
+                  (str "routed-reply\tcode\t2026-12-05T15:20:00Z"
+                       "\t2026-12-05T15:20:00Z\t" task-id "\t0\n"))
+      (let [board-before (slurp (str board-file))
+            created
+            (run project
+                 "bb" "-cp" (str (fs/path project "swarmforge" "scripts"))
+                 "-e"
+                 (str "(require '[pack-dashboard-request :as request])"
+                      "(request/create-routed-card!"
+                      " " (pr-str (str project))
+                      " " (pr-str routed-id)
+                      " \"routed-reply\""
+                      " " (pr-str task-id)
+                      " \"Routed card body.\\n\")"))]
+        (is (zero? (:exit created)) (:err created))
+        (start-fake-idle-agent! project input-log)
+        (let [routed (runner-once project 3600 0)
+              after-routed (regular-file-content input-log)]
+          (is (zero? (:exit routed)) (:err routed))
+          (is (str/includes? after-routed (str "[system " routed-id "]")))
+          (is (= board-before (slurp (str board-file)))
+              "delivery does not rewrite the active board"))
+
+        (write-file question-file "May the project continue?")
+        (let [clarified
+              (run project clarify-command "clarify-chat" clarification-id
+                   (str question-file) "--root" (str project))]
+          (is (zero? (:exit clarified)) (:err clarified)))
+        (let [answered
+              (pack-web-test
+               project "--test-post-chat-json" (str project)
+               (json/generate-string
+                {:text "continue"
+                 :request_id chat-id
+                 :clarification_id clarification-id}))]
+          (is (zero? (:exit answered)) (:err answered)))
+
+        (let [reply (runner-once project 3600 0)
+              after-reply (regular-file-content input-log)]
+          (is (zero? (:exit reply)) (:err reply))
+          (is (str/includes? after-reply (str "[phone " chat-id "]")))
+          (is (str/includes? after-reply "continue"))
+          (is (= 1
+                 (count
+                  (re-seq (re-pattern
+                           (str "\\[system "
+                                (java.util.regex.Pattern/quote routed-id)
+                                "\\]"))
+                          after-reply)))
+              "the routed event is delivered once")
+
+          (stop-agent-session! project)
+          (start-fake-idle-agent! project input-log)
+          (let [restarted (runner-once project 3600 0)
+                after-restart (regular-file-content input-log)]
+            (is (zero? (:exit restarted)) (:err restarted))
+            (is (= after-reply after-restart)
+                "runner and project-session restart do not redeliver either request")
+            (is (= 1
+                   (count
+                    (re-seq (re-pattern
+                             (str "\\[phone "
+                                  (java.util.regex.Pattern/quote chat-id)
+                                  "\\]"))
+                            after-restart)))
+                "the clarification response remains exactly once")))
+
+        (is (fs/regular-file?
+             (fs/path project ".swarmforge" "dashboard" "requests" "pending"
+                      (str routed-id ".request")))
+            "the active routed request remains pending until card completion")
+        (is (= board-before (slurp (str board-file))))
+        (let [completed
+              (run project
+                   "bb" "-cp" (str (fs/path project "swarmforge" "scripts"))
+                   "-e"
+                   (str "(require '[pack-dashboard-request :as request])"
+                        "(request/complete-routed-card-request!"
+                        " " (pr-str (str project))
+                        " " (pr-str task-id) ")"))]
+          (is (zero? (:exit completed)) (:err completed))
+          (is (fs/regular-file?
+               (fs/path project ".swarmforge" "dashboard" "requests" "done"
+                        (str routed-id ".request"))))))
+      (finally
+        (stop-agent-session! project)
+        (delete-tree! forge)))))
+
 (deftest continuation-nudge-clarification-state-is-project-scoped-and-fails-closed
   (let [forge (fixture-forge)
         project (fs/path forge "projects" "agent")

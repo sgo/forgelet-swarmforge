@@ -701,6 +701,110 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest confirmed-routed-delivery-does-not-block-clarification-replies
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-routed-reply."})
+        pane "Ask Codex to do anything\n"
+        routed-id "req-promote-task-routed-reply"
+        reply-id "req-clarification-reply"
+        clarification-id "clar-routed-reply"]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root routed-id "routed-reply" "task-routed-reply" "Routed card body\n")
+      (write-file
+       (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                (str reply-id ".request"))
+       (str "id: " reply-id "\n"
+            "status: pending\n"
+            "event_source: operator\n"
+            "event_kind: operator-request\n"
+            "reply_policy: required\n"
+            "clarification_id: " clarification-id "\n"
+            "created_at: 2026-12-05T15:30:00Z\n\n"
+            "continue\n"))
+      (let [routed-request (agent-runner/pending-request root)]
+        (is (= routed-id (:id routed-request)))
+        (write-delivered-request! root routed-request pane 1000))
+
+      (is (= reply-id (:id (agent-runner/pending-request root)))
+          "a confirmed routed delivery is retained but no longer selected")
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                    (str routed-id ".request")))
+          "delivery eligibility is separate from pending-request retention")
+
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (str/includes? (sent-buffer calls) (str "[phone " reply-id "]")))
+        (is (not (str/includes? (sent-buffer calls)
+                                (str "[system " routed-id "]")))))
+
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (not-any? #(= "set-buffer" (first %)) calls)
+            "repeated passes do not duplicate either delivery"))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                    (str routed-id ".request")))
+          "the routed request remains available for card lifecycle cleanup")
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest undelivered-routed-cards-precede-clarification-replies
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-routed-order."})
+        pane "Ask Codex to do anything\n"
+        routed-id "req-promote-task-routed-order"
+        reply-id "req-clarification-after-routed"]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root routed-id "routed-order" "task-routed-order" "Routed card body\n")
+      (pack-dashboard-request/create-request!
+       root "continue\n" reply-id)
+
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (str/includes? (sent-buffer calls)
+                           (str "[system " routed-id "]")))
+        (is (not (str/includes? (sent-buffer calls)
+                                (str "[phone " reply-id "]")))))
+
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (str/includes? (sent-buffer calls)
+                           (str "[phone " reply-id "]")))
+        (is (not (str/includes? (sent-buffer calls)
+                                (str "[system " routed-id "]")))))
+
+      (let [{:keys [calls]} (run-runner-tick! root pane)]
+        (is (not-any? #(= "set-buffer" (first %)) calls)
+            "neither confirmed delivery is submitted twice"))
+      (is (agent-runner/delivery-confirmed?
+           (agent-runner/delivery-state root routed-id)))
+      (is (agent-runner/delivery-confirmed?
+           (agent-runner/delivery-state root reply-id)))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest interrupted-routed-card-delivery-remains-retryable
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-routed-retry."})
+        pane "Ask Codex to do anything\n"
+        routed-id "req-promote-task-routed-retry"]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root routed-id "routed-retry" "task-routed-retry" "Routed card body\n")
+      (agent-runner/write-delivery-state!
+       root routed-id
+       {:request-id routed-id
+        :request-lifecycle "delivered"
+        :delivery-submit-intent-at (System/currentTimeMillis)})
+      (is (not (agent-runner/delivery-confirmed?
+                (agent-runner/delivery-state root routed-id))))
+      (is (= routed-id (:id (agent-runner/pending-request root))))
+
+      (let [{:keys [calls out]} (run-runner-tick! root pane)]
+        (is (str/includes? out "retrying unconfirmed routed delivery"))
+        (is (str/includes? (sent-buffer calls)
+                           (str "[system " routed-id "]")))
+        (is (agent-runner/delivery-confirmed?
+             (agent-runner/delivery-state root routed-id))))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest routed-card-completion-matches-task-and-fails-closed
   (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-legacy."})]
     (try
