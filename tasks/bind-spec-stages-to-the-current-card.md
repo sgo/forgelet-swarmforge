@@ -63,8 +63,24 @@ card.
   card.
 - Do not combine the previously active non-spec fix into this card.
 
+## Verification
+
+- `bb test` passed in detached code stage
+  `stage-job-code-1796487127157-f652609f`.
+- `bb crap` passed with 24 tests and 132 assertions; the coverage gate recorded
+  `target/coverage/lcov.info`.
+- `scripts/check-documentation.sh` passed with 3 documents, 5 sections and 0
+  executable examples.
+- Stage tests prove an old approved proposal whose files still hash current is
+  ignored for a different active card, automatic mode rebuilds approval for two
+  consecutive cards after fresh processes, and operator mode remains
+  fail-closed until the current card is proposed and approved.
+- A composed disposable project completed two consecutive detached spec
+  launches through the shared MCP-facing stage helper, with each job recording
+  its current card id.
+- Existing non-spec binding, approval evidence, retries, cancellation and
+  detached wake behavior remain covered.
+
 ## Operator acceptance
 
-After deployment, the active `player-controller-abstraction` spec launches
-through MCP and advances normally while the completed strict card remains
-historical evidence.
+- owner: operator | environment: active player-controller-abstraction project after composition | checks: launch its spec through MCP and confirm it advances normally while the completed strict card remains historical evidence | status: pending
