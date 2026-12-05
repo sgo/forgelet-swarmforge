@@ -41,8 +41,23 @@ The dashboard-answer helper recognizes an explicit instruction of the form
 - Do not match arbitrary file paths, credentials, issue text or generic
   `approve` wording.
 
+## Verification
+
+- `bb test` passed in detached code stage
+  `stage-job-code-1796500050373-da30ceb4`.
+- `bb crap` passed with 24 tests and 132 assertions; the coverage gate recorded
+  `target/coverage/lcov.info`.
+- `scripts/check-documentation.sh` passed with 3 documents, 5 sections and 0
+  executable examples.
+- Focused quick-reply tests passed with 6 tests and 168 assertions.
+- Mixed-case, sentence, inline-code and multiline approve-request instructions
+  produce the normalized exact reply text; the answer record stores the reply
+  action, exact text, `Reply:` label and pending status.
+- Bare approval, discussion, request descriptions, file paths, credentials,
+  malformed IDs and oversized IDs remain actionless. Existing reply-with,
+  tell-me, confirm-when, say-quoted and explicit opt-out behavior remains
+  covered.
+
 ## Operator acceptance
 
-When an agent answers with `approve request
-forge-request-sgo-innersource-forge-13`, the installed app displays a reply
-button that sends that exact text back to the project.
+- owner: operator | environment: installed Innersource dashboard and project chat | checks: answer with approve request forge-request-sgo-innersource-forge-13 and confirm the reply button sends that exact text back to the project | status: pending
