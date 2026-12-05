@@ -3458,6 +3458,115 @@
                      (or body "Operator request body.\n")))
     file))
 
+(deftest approve-request-instructions-require-one-exact-quick-reply
+  (let [forge (tmp-dir)
+        answer (fs/path forge "tmp" "answer.txt")
+        command (script "pack_dashboard_request.sh")
+        request-id "forge-request-sgo-innersource-forge-13"
+        cases
+        [["req-approve-request-case"
+          (str "Please APPROVE\nREQUEST `" request-id "` before continuing.\n")
+          (str "APPROVE REQUEST " request-id)]
+         ["req-approve-request-code"
+          (str "Review complete. `approve request " request-id "`\n")
+          (str "approve request " request-id)]
+         ["req-approve-request-sentence"
+          (str "The request is ready. Approve request " request-id
+               " in project chat.\n")
+          (str "Approve request " request-id)]
+         ["req-approve-request-multiline"
+          (str "The review is complete.\n\napprove request\n"
+               request-id "\n\nThen continue.\n")
+          (str "approve request " request-id)]]]
+    (setup-pack! forge ["specifier"])
+    (doseq [[id text expected] cases]
+      (let [pending (write-pending-chat! forge {:id id})]
+        (write-file answer text)
+        (let [challenged (run {:dir forge :ok? false}
+                              command "answer" id (str answer))
+              diagnostic (str (:err challenged) (:out challenged))]
+          (is (not (zero? (:exit challenged))))
+          (is (str/includes? diagnostic "Quick-reply action required"))
+          (is (str/includes? diagnostic expected))
+          (is (str/includes? diagnostic "--reply-with"))
+          (is (str/includes? diagnostic "--without-quick-reply"))
+          (is (fs/regular-file? pending)))
+
+        (let [answered (run {:dir forge}
+                            command "answer" id (str answer)
+                            "--reply-with" expected)
+              done (fs/path forge ".swarmforge/dashboard/requests/done"
+                            (str id ".request"))
+              stored (slurp (str done))
+              row (get (into {} (map (juxt :id identity)
+                                     (:chat (web-state forge))))
+                       id)]
+          (is (zero? (:exit answered)) (:err answered))
+          (is (str/includes? stored "action: reply\n"))
+          (is (str/includes?
+               stored (str "action_reply_text: " expected "\n")))
+          (is (str/includes?
+               stored (str "action_label: Reply: " expected "\n")))
+          (is (str/includes? stored "action_status: pending\n"))
+          (is (= {:type "reply"
+                  :reply_text expected
+                  :label (str "Reply: " expected)
+                  :status "pending"
+                  :available true}
+                 (first (:actions row)))))))
+
+    (write-pending-chat! forge {:id "req-approve-request-literal"})
+    (write-file answer (str "`approve request " request-id "`\n"))
+    (let [literal (run {:dir forge}
+                       command "answer" "req-approve-request-literal"
+                       (str answer) "--without-quick-reply")
+          row (get (into {} (map (juxt :id identity)
+                                 (:chat (web-state forge))))
+                   "req-approve-request-literal")]
+      (is (zero? (:exit literal)) (:err literal))
+      (is (not (contains? row :actions))))
+
+    (try
+      (fs/delete-tree forge)
+      (catch Exception _ nil))))
+
+(deftest approve-request-quick-replies-reject-generic-and-unsafe-text
+  (let [forge (tmp-dir)
+        answer (fs/path forge "tmp" "answer.txt")
+        command (script "pack_dashboard_request.sh")
+        valid "forge-request-sgo-innersource-forge-13"
+        ordinary
+        [["req-approve-bare" "approve\n"]
+         ["req-approve-this" "approve this\n"]
+         ["req-approve-discussion"
+          "We discussed the approval and agreed to review it later.\n"]
+         ["req-approve-description"
+          (str "Issue body: " valid " is waiting for review.\n")]
+         ["req-approve-path"
+          "approve request /Users/operator/private/forge-request\n"]
+         ["req-approve-token"
+          "approve request ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"]
+         ["req-approve-slash"
+          (str "approve request " valid "/../../private\n")]
+         ["req-approve-oversized"
+          (str "approve request forge-request-"
+               (apply str (repeat 170 "a")) "\n")]]]
+    (setup-pack! forge ["specifier"])
+    (doseq [[id text] ordinary]
+      (write-pending-chat! forge {:id id})
+      (write-file answer text)
+      (let [answered (run {:dir forge}
+                          command "answer" id (str answer))
+            row (get (into {} (map (juxt :id identity)
+                                   (:chat (web-state forge))))
+                     id)]
+        (is (zero? (:exit answered)) (:err answered))
+        (is (not (contains? row :actions))
+            (str id " must not infer a quick reply"))))
+    (try
+      (fs/delete-tree forge)
+      (catch Exception _ nil))))
+
 (deftest quick-reply-actions-require-metadata-and-preserve-exact-text
   ;; Given an answer that asks for a literal quick reply
   ;; When metadata is omitted, supplied, or overridden as literal prose

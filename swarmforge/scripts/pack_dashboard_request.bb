@@ -26,8 +26,9 @@
        "exactly one structured action with --approve-route-card. Use\n"
        "--without-route-card-action only when the response merely discusses the\n"
        "proposal and must not offer approval. Prose never selects or attaches an\n"
-       "action automatically. An apparent `reply with ...` instruction or a\n"
-       "`tell me` request or double-quoted `say \"...\"` instruction requires\n"
+       "action automatically. An apparent `reply with ...`, `approve request\n"
+       "forge-request-...`, `tell me` request or double-quoted `say \"...\"`\n"
+       "instruction requires\n"
        "either --reply-with or --without-quick-reply.\n"
        "The helper never infers reply text from prose. Only one structured action\n"
        "may be attached.\n"))
@@ -306,6 +307,10 @@
 (def reply-control-re #"[\p{Cc}\p{Cf}]")
 (def reply-command-re
   #"(?i)^(?:sudo\s+)?(?:rm|git|bb|sh|bash|zsh|curl|wget|gh|npm|mvn|java|node|python|ruby|perl|kill|pkill|chmod|chown|mkdir|mv|cp)\b")
+(def forge-request-id-re
+  #"forge-request-[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
+(def apparent-approve-request-re
+  #"(?is)(?<![A-Za-z0-9])`?\s*(approve\s+request\s+)`?(forge-request-[A-Za-z0-9][A-Za-z0-9._~:-]{0,200})`?(?![A-Za-z0-9._~:/\\-])")
 (def apparent-reply-instruction-re
   #"(?i)\b(?:reply\s+with|reply|respond\s+with)\s+`([^`\r\n]{1,200})`")
 (def apparent-confirm-when-request-re
@@ -366,6 +371,25 @@
           str/trim
           not-empty
           (action-text 120)))
+
+(defn safe-forge-request-id [value]
+  (let [value (some-> value str/trim not-empty)]
+    (when (and value
+               (re-matches forge-request-id-re value)
+               (not (re-find chat-token-re value)))
+      value)))
+
+(defn normalized-instruction-text [value]
+  (some-> value
+          (str/replace #"\s+" " ")
+          str/trim
+          not-empty))
+
+(defn apparent-approve-request-instruction [text]
+  (when-let [[_ prefix request-id]
+             (re-find apparent-approve-request-re (or text ""))]
+    (when-let [request-id (safe-forge-request-id request-id)]
+      (normalized-instruction-text (str prefix request-id)))))
 
 (defn apparent-confirmation-request? [text]
   (boolean (re-find apparent-confirmation-request-re (or text ""))))
@@ -1276,8 +1300,13 @@
         _ (when route-action
             (response-proposal-action! text (:proposal_id route-action)))
         _ (when (and (nil? action) (not without-quick-reply))
-            (let [instruction (apparent-reply-instruction text)]
+            (let [approve-request
+                  (apparent-approve-request-instruction text)
+                  instruction (apparent-reply-instruction text)]
               (cond
+                approve-request
+                (quick-reply-challenge! id approve-request)
+
                 instruction
                 (quick-reply-challenge! id instruction)
 
