@@ -70,8 +70,24 @@ persist-detached-stage-wake-request-identity
 - Do not change MCP card completion behavior.
 - Preserve the local stage helper for projects outside the MCP-only allowlist.
 
+## Verification
+
+- `bb test` passed in detached code stage
+  `stage-job-code-1796486039767-9795f3e7`.
+- `bb crap` passed with 24 tests and 132 assertions; the coverage gate recorded
+  `target/coverage/lcov.info`.
+- `scripts/check-documentation.sh` passed with 3 documents, 5 sections and 0
+  executable examples.
+- Focused stage tests prove foreground and detached non-spec launches replace a
+  stale completed state card, retain the completed row as `done`, persist the
+  current card before launch, and record the current card name, id and lane in
+  the detached job and events.
+- Zero active cards and multiple active cards fail before state, job or board
+  mutation. Project pseudo-rows, queued rows and done rows are ignored.
+- The full composed-project suite passes with 48 tests and 871 assertions,
+  preserving spec bootstrap, approval, retry, cancellation and bounded
+  execution behavior.
+
 ## Operator acceptance
 
-On a disposable fixture and then the repaired forgelet-swarmforge runtime,
-confirm a stale completed card cannot be resurrected and a non-spec job records
-the one current card.
+- owner: operator | environment: disposable fixture and repaired forgelet-swarmforge runtime | checks: confirm a stale completed card cannot be resurrected and a non-spec stage job records the one current card | status: pending
