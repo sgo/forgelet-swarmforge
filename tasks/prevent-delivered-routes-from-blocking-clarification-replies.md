@@ -70,6 +70,13 @@ lifecycle purposes but must not starve later operator requests.
 - A composed-project restart test proves the routed event and clarification
   response are not redelivered after runner and project-session restart, while
   the routed request remains pending and the board is unchanged.
+- The reviewed layer was pushed to `origin/forgelet`, composed into
+  Innersource with bridge files preserved, and only the `game-components`
+  project runtime was restarted.
+- The live restarted runner skipped the confirmed
+  `strict-kmp-mutation-gate` routed event, delivered the pending
+  `req-project-clarification-db294...` response once, and left the routed
+  request pending while the agent resumed work.
 
 ## Operator acceptance
 
