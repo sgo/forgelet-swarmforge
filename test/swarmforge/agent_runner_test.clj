@@ -1043,6 +1043,174 @@
         (finally
           (fs/delete-tree root))))))
 
+(deftest request-scans-tolerate-pending-to-done-moves
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-scan-move."})
+        pane "Ask Codex to do anything\n"
+        pending-dir (fs/path root ".swarmforge" "dashboard" "requests" "pending")
+        done-dir (fs/path root ".swarmforge" "dashboard" "requests" "done")
+        old-id "req-promote-task-before-move"
+        next-id "req-promote-task-after-move"]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root old-id "before-move" "task-before-move" "Old card\n")
+      (let [snapshot (agent-runner/request-files root)
+            pending (fs/path pending-dir (str old-id ".request"))
+            done (fs/path done-dir (str old-id ".request"))]
+        (fs/create-dirs done-dir)
+        (fs/move pending done)
+        (with-redefs [agent-runner/request-files (constantly snapshot)]
+          (is (= [] (agent-runner/all-pending-requests root)))
+          (is (nil? (agent-runner/pending-request root)))
+          (let [{:keys [calls]} (run-runner-tick! root pane)]
+            (is (empty? calls)
+                "a moved request is not delivered from the stale pending path")))
+        (let [records (keep agent-runner/parse-request
+                            (agent-runner/request-record-files root))]
+          (is (= 1 (count (filter #(= old-id (:id %)) records)))
+              "the next scan reads the request once from done"))
+
+        (pack-dashboard-request/create-routed-card!
+         root next-id "after-move" "task-after-move" "Next card\n")
+        (let [{:keys [calls]} (run-runner-tick! root pane)]
+          (is (str/includes? (sent-buffer calls)
+                             (str "[system " next-id "]")))
+          (is (not (str/includes? (sent-buffer calls)
+                                  (str "[system " old-id "]"))))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest request-scans-skip-removed-files-and-keep-malformed-files-visible
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-scan-remove."})
+        pending-dir (fs/path root ".swarmforge" "dashboard" "requests" "pending")]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root "req-promote-task-removed" "removed" "task-removed" "Removed\n")
+      (let [snapshot (agent-runner/request-files root)]
+        (fs/delete (first snapshot))
+        (with-redefs [agent-runner/request-files (constantly snapshot)]
+          (is (= [] (agent-runner/all-pending-requests root))
+              "a file removed after enumeration is skipped")))
+
+      (let [malformed (fs/path pending-dir "req-malformed-persistent.request")]
+        (write-file malformed
+                    (str "id: req-malformed-persistent\n"
+                         "status: pending\n"
+                         "event_source: operator\n"
+                         "event_kind: routed-card\n"
+                         "reply_policy: required\n\n"
+                         "Malformed mixed event.\n"))
+        (let [request (first (agent-runner/all-pending-requests root))]
+          (is (= "req-malformed-persistent" (:id request)))
+          (is (= :invalid-event (:event-type request)))
+          (is (= :invalid-event
+                 (agent-runner/request-delivery-kind root request))
+              "the malformed record remains visible instead of becoming a move")))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest clarification-state-survives-a-mid-scan-directory-move
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-clar-move."})
+        pending-dir (fs/path root ".swarmforge" "dashboard" "requests" "pending")
+        done-dir (fs/path root ".swarmforge" "dashboard" "requests" "done")
+        id "clar-moved-during-scan"
+        pending (fs/path pending-dir (str id ".request"))
+        done (fs/path done-dir (str id ".request"))
+        original agent-runner/request-files-in]
+    (try
+      (write-file
+       pending
+       (str "id: " id "\n"
+            "status: open\n"
+            "author: project-agent\n"
+            "direction: project-agent\n"
+            "kind: clarification\n"
+            "clarification_id: " id "\n"
+            "attention_state: unseen\n\n"
+            "May I continue?\n"))
+      (fs/create-dirs done-dir)
+      (with-redefs
+        [agent-runner/request-files-in
+         (fn [dir]
+           (let [paths (original dir)]
+             (when (= (str dir) (str pending-dir))
+               (fs/move pending done))
+             paths))]
+        (is (= {:lifecycle :open :ids [id]}
+               (agent-runner/clarification-state root))
+            "the done copy is read and the stale pending path is skipped"))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest unsafe-and-unreadable-request-records-still-fail-closed
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-scan-unsafe."})
+        pending-dir (fs/path root ".swarmforge" "dashboard" "requests" "pending")
+        target (fs/path root "outside.request")]
+    (try
+      (write-file target "id: symlink-request\nstatus: pending\n\nBad\n")
+      (fs/create-dirs pending-dir)
+      (fs/create-sym-link (fs/path pending-dir "req-symlink.request") target)
+      (let [error (try
+                    (agent-runner/all-pending-requests root)
+                    nil
+                    (catch clojure.lang.ExceptionInfo error error))]
+        (is (some? error))
+        (is (= :unsafe-request-record (:reason (ex-data error))))
+        (is (= {:lifecycle :invalid :reason "unsafe-record"}
+               (agent-runner/clarification-state root))))
+      (fs/delete (fs/path pending-dir "req-symlink.request"))
+
+      (fs/create-dirs (fs/path pending-dir "req-directory.request"))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (agent-runner/all-pending-requests root)))
+      (fs/delete (fs/path pending-dir "req-directory.request"))
+
+      (let [unreadable (fs/path pending-dir "req-unreadable.request")]
+        (write-file unreadable
+                    "id: req-unreadable\nstatus: pending\n\nUnreadable\n")
+        (fs/set-posix-file-permissions unreadable "---------")
+        (try
+          (let [error (try
+                        (agent-runner/all-pending-requests root)
+                        nil
+                        (catch Exception error error))]
+            (is (some? error)
+                "non-move I/O failures remain visible")
+            (is (not= :unsafe-request-record
+                      (:reason (ex-data error)))))
+          (finally
+            (fs/set-posix-file-permissions unreadable "rw-------"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest card-completion-promotion-race-does-not-stop-the-next-delivery
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-promote-race."})
+        pane "Ask Codex to do anything\n"
+        old-id "req-promote-task-completing"
+        next-id "req-promote-task-promoted"]
+    (try
+      (pack-dashboard-request/create-routed-card!
+       root old-id "completing" "task-completing" "Completing card\n")
+      (let [snapshot (agent-runner/request-files root)]
+        (is (= old-id (:id (pack-dashboard-request/complete-routed-card-request!
+                            root "task-completing"))))
+        (pack-dashboard-request/create-routed-card!
+         root next-id "promoted" "task-promoted" "Promoted card\n")
+        (with-redefs [agent-runner/request-files (constantly snapshot)]
+          (let [{:keys [calls]} (run-runner-tick! root pane)]
+            (is (empty? calls)
+                "the scan observes completion without crashing or repasting")))
+        (let [{:keys [calls]} (run-runner-tick! root pane)]
+          (is (str/includes? (sent-buffer calls)
+                             (str "[system " next-id "]")))))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "done"
+                    (str old-id ".request"))))
+      (is (fs/regular-file?
+           (fs/path root ".swarmforge" "dashboard" "requests" "pending"
+                    (str next-id ".request"))))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest ordinary-pending-requests-keep-fifo-order
   (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-runner-fifo."})]
     (try

@@ -5,7 +5,12 @@
             [babashka.process :as process]
             [clojure.edn :as edn]
             [clojure.java.shell :as sh]
-            [clojure.string :as str]))
+            [clojure.string :as str])
+  (:import [java.io FileNotFoundException]
+           [java.nio.channels Channels FileChannel]
+           [java.nio.file Files LinkOption
+            NoSuchFileException OpenOption StandardOpenOption]
+           [java.nio.file.attribute BasicFileAttributes]))
 
 (load-file (str (fs/path (fs/parent *file*) "stage_jobs.bb")))
 (load-file (str (fs/path (fs/parent *file*) "pack_dashboard_request.bb")))
@@ -186,9 +191,45 @@
     (request-files-in (fs/path root ".swarmforge" "dashboard" "requests" "pending"))
     (request-files-in (fs/path root ".swarmforge" "dashboard" "requests" "done")))))
 
-(defn parse-request [file]
-  (let [text (slurp (str file))
-        [headers body] (str/split text #"\n\n" 2)
+(defn unsafe-request-record! []
+  (throw (ex-info "Unsafe request record"
+                  {:reason :unsafe-request-record})))
+
+(defn read-request-text [file]
+  (let [path (fs/path file)
+        nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
+        attrs (try
+                (Files/readAttributes path BasicFileAttributes nofollow)
+                (catch NoSuchFileException _ nil)
+                (catch FileNotFoundException _ nil))]
+    (cond
+      (nil? attrs)
+      nil
+
+      (.isSymbolicLink attrs)
+      (unsafe-request-record!)
+
+      (not (.isRegularFile attrs))
+      (unsafe-request-record!)
+
+      :else
+      (try
+        (with-open [channel
+                    (FileChannel/open
+                     path
+                     (into-array OpenOption
+                                 [StandardOpenOption/READ
+                                  LinkOption/NOFOLLOW_LINKS]))]
+          (slurp (Channels/newInputStream channel)))
+        (catch NoSuchFileException _ nil)
+        (catch FileNotFoundException _ nil)
+        (catch Exception error
+          (if (Files/isSymbolicLink path)
+            (unsafe-request-record!)
+            (throw error)))))))
+
+(defn parse-request-text [file text]
+  (let [[headers body] (str/split text #"\n\n" 2)
         entries (into {}
                       (for [line (str/split-lines headers)
                             :let [[key value] (str/split line #":\s*" 2)]
@@ -242,6 +283,10 @@
       (contains? entries "attention_state")
       (assoc :attention (get entries "attention_state")))))
 
+(defn parse-request [file]
+  (when-let [text (read-request-text file)]
+    (parse-request-text file text)))
+
 (def clarification-id-pattern
   #"clar-[A-Za-z0-9][A-Za-z0-9._~:-]{0,139}")
 (def clarification-lifecycles #{"open" "answered" "withdrawn"})
@@ -268,33 +313,30 @@
 
 (defn clarification-state [root]
   (try
-    (if-let [problem
-             (some (fn [path]
-                     (when-not (and (fs/regular-file? path)
-                                    (not (fs/sym-link? path)))
-                       "unsafe-record"))
-                   (request-record-files root))]
-      {:lifecycle :invalid :reason problem}
-      (let [records (map parse-request (request-record-files root))
-            candidates (filter clarification-candidate? records)]
-        (cond
-          (some (complement valid-clarification-record?) candidates)
-          {:lifecycle :invalid :reason "malformed-clarification"}
+    (let [records (keep parse-request (request-record-files root))
+          candidates (filter clarification-candidate? records)]
+      (cond
+        (some (complement valid-clarification-record?) candidates)
+        {:lifecycle :invalid :reason "malformed-clarification"}
 
-          (some (fn [[_ matches]] (> (count matches) 1))
-                (group-by :clarification_id candidates))
-          {:lifecycle :invalid :reason "ambiguous-clarification-id"}
+        (some (fn [[_ matches]] (> (count matches) 1))
+              (group-by :clarification_id candidates))
+        {:lifecycle :invalid :reason "ambiguous-clarification-id"}
 
-          :else
-          (let [ids (->> candidates
-                         (filter #(= "open" (:status %)))
-                         (map :clarification_id)
-                         distinct
-                         sort
-                         vec)]
-            (if (seq ids)
-              {:lifecycle :open :ids ids}
-              {:lifecycle :clear})))))
+        :else
+        (let [ids (->> candidates
+                       (filter #(= "open" (:status %)))
+                       (map :clarification_id)
+                       distinct
+                       sort
+                       vec)]
+          (if (seq ids)
+            {:lifecycle :open :ids ids}
+            {:lifecycle :clear}))))
+    (catch clojure.lang.ExceptionInfo error
+      (if (= :unsafe-request-record (:reason (ex-data error)))
+        {:lifecycle :invalid :reason "unsafe-record"}
+        {:lifecycle :invalid :reason "unreadable-clarification-state"}))
     (catch Exception _
       {:lifecycle :invalid :reason "unreadable-clarification-state"})))
 
@@ -549,7 +591,7 @@
 
 (defn all-pending-requests [root]
   (->> (request-files root)
-       (map parse-request)
+       (keep parse-request)
        (filter #(= "pending" (:status %)))
        vec))
 
