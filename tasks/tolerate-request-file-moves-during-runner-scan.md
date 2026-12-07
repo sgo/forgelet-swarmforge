@@ -93,8 +93,26 @@ Introduce one safe request-read boundary rather than catching
   fixed layer is deployed; source behavior must recover by itself on subsequent
   scans.
 
+## Verification
+
+- `bb test` passed in detached code stage
+  `stage-job-code-1796669061066-e1c7ad7c`, including the composed-project
+  request-delivery suite.
+- `bb crap` passed with 24 tests and 132 assertions; the coverage gate recorded
+  `target/coverage/lcov.info`.
+- `scripts/check-documentation.sh` passed with 3 documents, 5 sections and 0
+  executable examples.
+- Focused runner tests passed with 24 tests and 206 assertions.
+- Deterministic scans proved a pending-to-done move and an outright removal are
+  skipped without delivery; the following scan reads done once and delivers a
+  newly promoted card.
+- Clarification projection survived a mid-scan directory move. Malformed
+  records remained invalid, while symlinks, unsafe types and non-move I/O
+  failures remained fail-closed.
+- A routed-card completion followed by next-card promotion no longer stops the
+  runner or repastes the completed card, and the promoted prompt is delivered
+  on the next tick.
+
 ## Operator acceptance
 
-After deploying the fixed layer, complete one routed card whose completion
-promotes another card. Confirm the runner remains alive and the idle agent
-receives the next card prompt without restarting the project.
+- owner: operator | environment: deployed project runner with an idle agent | checks: complete one routed card that promotes another card and confirm the runner stays alive and delivers the next prompt without a project restart | status: pending
