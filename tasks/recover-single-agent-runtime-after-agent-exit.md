@@ -56,3 +56,7 @@ active forge or stop a running project runtime.
    transcript.
 7. Exercise a disposable composed project through open, forced agent exit,
    recovery, `--health-project`, and Close.
+
+## Operator acceptance
+
+None.
