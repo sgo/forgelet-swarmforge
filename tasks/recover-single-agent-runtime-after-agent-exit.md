@@ -57,6 +57,30 @@ active forge or stop a running project runtime.
 7. Exercise a disposable composed project through open, forced agent exit,
    recovery, `--health-project`, and Close.
 
+Verification evidence:
+
+- The official detached code stage
+  `stage-job-code-1797545125158-4d00fc03` passed `bb test`: 603 Babashka tests
+  and 5,402 assertions, 20 Playwright tests, and the bounded-projection E2E.
+- The official clean stage passed `bb crap`: 38 helper namespaces instrumented,
+  24 tests and 132 assertions, and `target/coverage/lcov.info` recorded.
+- The official documentation stage passed `scripts/check-documentation.sh` with
+  3 documents, 5 sections and 0 executable examples.
+- Real-tmux fixture tests forced an agent exit after readiness and proved that a
+  replacement agent became ready and attachable while preserving project state,
+  the request identities and the submitted delivery record. Pending requests
+  were delivered exactly once and in-flight requests were not replayed.
+- Recovery attempts used 20 ms then the 40 ms cap; exhaustion removed the stale
+  open marker, stopped the fake dashboard and agent session, and left a bounded
+  `:exhausted` / `:restart-limit` record with only process and exit facts.
+- A Close issued during recovery backoff stopped the supervisor without a later
+  respawn. A logged-out Claude fixture remained held without entering the
+  restart loop, including after its process exited.
+- A disposable composed project was opened, its agent process forced to exit,
+  recovered into a ready session under the same runtime relay, passed
+  `--health-project`, and then closed without leaving tmux sessions or an open
+  marker.
+
 ## Operator acceptance
 
 None.
