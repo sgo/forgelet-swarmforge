@@ -542,9 +542,38 @@
         (catch Exception _
           false)))))
 
+(defn read-edn-file-safe [file]
+  (when (fs/regular-file? file)
+    (try
+      (let [value (edn/read-string (slurp (str file)))]
+        (when (map? value) value))
+      (catch Exception _ nil))))
+
+(defn process-start-identity [pid]
+  (when pid
+    (let [result (process/sh {:continue true}
+                             "ps" "-o" "lstart=" "-p" (str pid))]
+      (when (zero? (:exit result))
+        (not-empty (str/trim (:out result)))))))
+
+(defn ready-process-live? [ready]
+  (let [pid (:pid ready)
+        expected (:start_identity ready)]
+    (or (nil? pid)
+        (and (zero? (:exit (process/sh {:continue true}
+                                      "kill" "-0" (str pid))))
+             (or (str/blank? (str expected))
+                 (= expected (process-start-identity pid)))))))
+
 (defn agent-session-ready? [project]
-  (tmux-session? (fs/path project ".swarmforge" "agent-tmux.sock")
-                 "swarmforge-agent"))
+  (let [state-dir (fs/path project ".swarmforge")]
+    (and (tmux-session? (fs/path state-dir "agent-tmux.sock")
+                        "swarmforge-agent")
+         (let [ready (read-edn-file-safe
+                      (fs/path state-dir "agent-ready.edn"))]
+           (and (= "forgelet.agent-ready/v1" (:schema ready))
+                (= :ready (:state ready))
+                (ready-process-live? ready))))))
 
 (defn project-tmux-socket [project]
   (let [file (fs/path project ".swarmforge" "tmux-socket")]

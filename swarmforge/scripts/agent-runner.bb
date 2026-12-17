@@ -108,30 +108,86 @@
 (defn pid-file [root]
   (fs/path root ".swarmforge" "agent-runner.pid"))
 
+(defn agent-process-file [root]
+  (fs/path root ".swarmforge" "agent-process.edn"))
+
+(defn agent-exit-file [root]
+  (fs/path root ".swarmforge" "agent-exit.edn"))
+
+(defn agent-recovery-file [root]
+  (fs/path root ".swarmforge" "agent-recovery.edn"))
+
+(defn agent-ready-file [root]
+  (fs/path root ".swarmforge" "agent-ready.edn"))
+
+(defn supervision-stop-file [root]
+  (fs/path root ".swarmforge" "agent-supervision.stop"))
+
+(defn supervision-stopped? [root]
+  (fs/exists? (supervision-stop-file root)))
+
+(defn mark-supervision-stopped! [root]
+  (let [file (supervision-stop-file root)]
+    (fs/create-dirs (fs/parent file))
+    (spit (str file) (str (System/currentTimeMillis) "\n"))))
+
+(defn clear-supervision-stopped! [root]
+  (fs/delete-if-exists (supervision-stop-file root)))
+
+(defn clear-ready-marker! [root]
+  (fs/delete-if-exists (agent-ready-file root)))
+
+(defn clear-supervision-state! [root]
+  (doseq [file [(agent-process-file root)
+                (agent-exit-file root)
+                (agent-recovery-file root)
+                (agent-ready-file root)]]
+    (fs/delete-if-exists file)))
+
 (defn running-pid [root]
   (let [file (pid-file root)]
     (when (fs/regular-file? file)
       (not-empty (str/trim (slurp (str file)))))))
 
 (defn runner-process? [root pid]
-  (and (zero? (:exit (sh/sh {:continue true} "kill" "-0" pid)))
-       (let [command (:out (sh/sh {:continue true}
-                                  "ps" "-p" pid "-o" "command="))]
+  (and (zero? (:exit (process/sh {:continue true} "kill" "-0" pid)))
+       (let [command (:out (process/sh {:continue true}
+                                       "ps" "-p" pid "-o" "command="))]
          (and (str/includes? command "agent-runner")
               (str/includes? command (str "--root " root))))))
 
-(declare stop-agent!)
+(declare stop-agent! clear-login-required!)
+
+(defn wait-for-runner-stop! [root pid timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (cond
+        (not (runner-process? root pid)) true
+        (>= (System/currentTimeMillis) deadline) false
+        :else
+        (do
+          (Thread/sleep 100)
+          (recur))))))
 
 (defn stop! [root]
+  ;; Close intent is durable before the supervisor is signalled. A recovery
+  ;; already in progress must observe this marker instead of creating another
+  ;; agent after tmux has been stopped.
+  (mark-supervision-stopped! root)
   (when-let [pid (running-pid root)]
     (if (runner-process? root pid)
-      (let [result (sh/sh {:continue true} "kill" pid)]
-        (if (zero? (:exit result))
-          (println (str "Stopped agent runner " pid))
-          (println (str "Agent runner " pid " is not running"))))
+      (do
+        (process/sh {:continue true} "kill" "-TERM" pid)
+        (when-not (wait-for-runner-stop! root pid 5000)
+          (process/sh {:continue true} "kill" "-KILL" pid)
+          (wait-for-runner-stop! root pid 1000))
+        (println (str "Stopped agent runner " pid)))
       (println (str "Ignored stale agent runner PID " pid)))
     (fs/delete-if-exists (pid-file root)))
-  (stop-agent! root))
+  ;; Supervision has ended before the agent is stopped.
+  (stop-agent! root)
+  (clear-login-required! root)
+  (clear-supervision-state! root))
 
 (defn dashboard-url [root]
   (let [file (fs/path root ".swarmforge" "dashboard-url")]
@@ -812,71 +868,13 @@
     (str/includes? (or text "") "Trust this folder?")
     ["1" "C-m"]))
 
-(declare settle-agent-session-state!)
-
-(defn start-agent-session! [root command]
-  (if-not (session? root)
-    (do
-      (fs/create-dirs (fs/path root ".swarmforge"))
-      (when (and (fs/exists? (socket-file root))
-                 (not (fs/regular-file? (socket-file root))))
-        (delete-socket-file! root))
-      (spit (str (socket-file root)) (str (agent-socket root) "\n"))
-      (let [env-loader (fs/path (fs/parent *file*)
-                                "load-project-runtime-env.sh")
-            _ (when-not (fs/regular-file? env-loader)
-                (exit! 1 (str "Project runtime environment loader not found: "
-                              env-loader)))
-            validation (process/sh {:continue true} "bash" (str env-loader) "--check")
-            _ (when-not (zero? (:exit validation))
-                (exit! 1 "Project runtime environment failed:"
-                        (str/trim (str (:err validation) (:out validation)))))
-            terminal (normalized-terminal)
-            result (tmux root "new-session" "-d" "-s" session-name
-                         "-c" (str root)
-                         (str "export PATH=" (sq (str (fs/path root ".swarmforge" "bin")
-                                                      ":"
-                                                      (fs/path root "swarmforge" "scripts")
-                                                      ":"
-                                                      (or (System/getenv "PATH") "")))
-                              "; export TERM=" (sq terminal)
-                              "; export SWARMFORGE_TMUX_TERM=" (sq terminal)
-                              "; unset NO_COLOR"
-                              "; exec bash " (sq (str env-loader)) " "
-                              (sq command)))]
-        (when-not (zero? (:exit result))
-          (exit! 1 "Could not start the agent session: " (:err result))))))
-  ;; Also correct a session that predates the project-name behavior. The
-  ;; persistent session survives a relay restart, so naming only a new session
-  ;; would leave an upgraded project showing "codex" until it was killed.
-  (name-agent-window! root)
-  (let [state (if (session? root)
-                (settle-agent-session-state! root)
-                :failed)]
-    (cond
-      (= :ready state)
-      (do
-        (clear-login-required! root)
-        state)
-
-      (= :login-required state)
-      (do
-        (record-login-required! root)
-        state)
-
-      (= :busy state)
-      state
-
-      :else
-      (let [message (str/trim (or (visible-pane root) ""))]
-        (stop-agent! root)
-        (exit! 1 "Agent session did not become ready:"
-                (when-not (str/blank? message) message))))))
-
 (defn settle-agent-session-state! [root]
   (loop [waited 0]
     (let [text (or (visible-pane root) "")]
       (cond
+        (fs/regular-file? (agent-exit-file root))
+        :exited
+
         (claude-login-required? text) :login-required
 
         (ready? root (some-> (pending-request root) :id)) :ready
@@ -915,7 +913,549 @@
       (tmux root "kill-session" "-t" session-name)
       (println "Stopped agent session" session-name))
     (println "Agent session is not running"))
+  (clear-ready-marker! root)
   (delete-socket-file! root))
+
+(def process-schema "forgelet.agent-process/v1")
+(def exit-schema "forgelet.agent-exit/v1")
+(def ready-schema "forgelet.agent-ready/v1")
+(def recovery-schema "forgelet.agent-recovery/v1")
+
+(def ^:dynamic *recovery-config* nil)
+
+(defn env-long [name fallback]
+  (try
+    (max 0 (Long/parseLong (or (System/getenv name) (str fallback))))
+    (catch Exception _
+      fallback)))
+
+(defn recovery-config []
+  (or *recovery-config*
+      {:max-restarts (env-long "SWARMFORGE_AGENT_RECOVERY_LIMIT" 5)
+       :base-backoff-ms (env-long "SWARMFORGE_AGENT_RECOVERY_BASE_MS" 1000)
+       :max-backoff-ms (env-long "SWARMFORGE_AGENT_RECOVERY_MAX_MS" 30000)
+       :stable-ms (env-long "SWARMFORGE_AGENT_RECOVERY_STABLE_MS" 300000)
+       :poll-ms (max 10 (env-long "SWARMFORGE_AGENT_RECOVERY_POLL_MS" 50))}))
+
+(defn read-edn-state [file]
+  (when (fs/regular-file? file)
+    (try
+      (let [state (edn/read-string (slurp (str file)))]
+        (when (map? state) state))
+      (catch Exception _ nil))))
+
+(defn write-edn-state! [file state]
+  (fs/create-dirs (fs/parent file))
+  (stage-jobs/atomic-write-edn! file state))
+
+(defn recovery-state [root]
+  (let [state (read-edn-state (agent-recovery-file root))]
+    (when (= recovery-schema (:schema state))
+      state)))
+
+(defn write-recovery-state! [root state]
+  (write-edn-state! (agent-recovery-file root)
+                    (assoc state :schema recovery-schema)))
+
+(defn current-process-id []
+  (.pid (java.lang.ProcessHandle/current)))
+
+(defn initial-recovery-state []
+  {:schema recovery-schema
+   :supervisor_pid (current-process-id)
+   :attempts 0
+   :max-restarts (:max-restarts (recovery-config))})
+
+(defn process-state [root]
+  (let [state (read-edn-state (agent-process-file root))]
+    (when (= process-schema (:schema state))
+      state)))
+
+(defn exit-state [root]
+  (let [state (read-edn-state (agent-exit-file root))]
+    (when (= exit-schema (:schema state))
+      state)))
+
+(defn process-live? [process]
+  (when process
+    (let [pid (:pid process)
+          start-identity (:start_identity process)]
+      (and pid
+           (or (and (not (str/blank? (str start-identity)))
+                    (stage-jobs/process-matches? pid start-identity))
+               (and (str/blank? (str start-identity))
+                    (stage-jobs/process-live? pid)))))))
+
+(defn matching-process [root state]
+  (let [process (process-state root)]
+    (when (and process
+               (:generation state)
+               (= (:generation state) (:generation process)))
+      process)))
+
+(defn matching-exit [root state]
+  (let [exit (exit-state root)]
+    (when (and exit
+               (:generation state)
+               (= (:generation state) (:generation exit)))
+      exit)))
+
+(defn bounded-exit-facts
+  ([exit]
+   (when exit
+     (cond-> {:cause (cond
+                       (= 0 (:exit_status exit)) :exited
+                       (some? (:exit_status exit)) :nonzero-exit
+                       :else :process-missing)}
+       (:pid exit) (assoc :process-pid (:pid exit))
+       (some? (:exit_status exit)) (assoc :exit-status (:exit_status exit)))))
+  ([cause process]
+   (cond-> {:cause cause}
+     (:pid process) (assoc :process-pid (:pid process)))))
+
+(defn exit-for-state [root state]
+  (bounded-exit-facts (matching-exit root state)))
+
+(defn process-exit-for-state [root state]
+  (let [process (matching-process root state)]
+    (when (and (:managed state)
+               (:generation state)
+               process
+               (not (process-live? process)))
+      ;; The pane writes its exit record immediately after wait returns. Give
+      ;; that atomic move a short chance before recording a missing process.
+      (loop [waited 0]
+        (if-let [facts (exit-for-state root state)]
+          facts
+          (if (>= waited 500)
+            (bounded-exit-facts :process-missing process)
+            (do
+              (Thread/sleep 25)
+              (recur (+ waited 25)))))))))
+
+(defn observed-exit [root state]
+  (or (exit-for-state root state)
+      (process-exit-for-state root state)
+      (when-not (session? root)
+        (bounded-exit-facts :session-missing
+                            (matching-process root state)))))
+
+(defn pane-pid [root]
+  (let [result (tmux root "display-message" "-p"
+                     "-t" session-name "#{pane_pid}")]
+    (when (zero? (:exit result))
+      (not-empty (str/trim (:out result))))))
+
+(defn ready-process-facts [root state]
+  (let [process (or (matching-process root state) (process-state root))
+        unmanaged-pid (when-not (:managed state) (pane-pid root))]
+    (cond
+      process
+      {:generation (:generation process)
+       :pid (:pid process)
+       :start_identity (:start_identity process)
+       :managed true}
+
+      unmanaged-pid
+      {:pid unmanaged-pid
+       :start_identity (stage-jobs/process-start-identity unmanaged-pid)
+       :managed false}
+
+      :else
+      {:managed (boolean (:managed state))})))
+
+(defn stable-period-complete? [root state now config]
+  (let [ready-since (:ready-since state)
+        stable-ms (long (:stable-ms config))]
+    (and (:recovered state)
+         ready-since
+         (>= (- now (long ready-since)) stable-ms))))
+
+(defn record-ready-state! [root state now config]
+  (clear-login-required! root)
+  (let [facts (ready-process-facts root state)
+        reset? (stable-period-complete? root state now config)
+        previous-state (:state state)
+        ready-since (if (contains? #{:starting :backoff} previous-state)
+                      now
+                      (or (:ready-since state) now))
+        updated (cond-> (assoc state
+                               :state :supervising
+                               :ever-ready true
+                               :managed (:managed facts)
+                               :generation (or (:generation facts)
+                                               (:generation state))
+                               :ready-since ready-since
+                               :recovered (if reset? false (:recovered state)))
+                  reset? (assoc :attempts 0
+                                :recovered false))]
+    (write-edn-state! (agent-ready-file root)
+                      (cond-> (assoc facts
+                                     :schema ready-schema
+                                     :state :ready
+                                     :ready_at now)
+                        (:generation updated)
+                        (assoc :generation (:generation updated))))
+    (write-recovery-state! root updated)
+    updated))
+
+(defn record-login-state! [root state exit now]
+  (clear-ready-marker! root)
+  (record-login-required! root)
+  (let [updated (assoc state
+                       :state :held-login-required
+                       :held_at now
+                       :last-exit (or exit (:last-exit state)))]
+    (write-recovery-state! root updated)
+    updated))
+
+(defn backoff-delay-ms [attempt base maximum]
+  (loop [delay (max 0 (long base))
+         remaining (max 0 (dec (long attempt)))
+         cap (max 0 (long maximum))]
+    (if (or (zero? remaining) (>= delay cap))
+      (min delay cap)
+      (recur (min cap (* delay 2)) (dec remaining) cap))))
+
+(defn recovery-limit [state config]
+  (long (or (:max-restarts state) (:max-restarts config))))
+
+(defn wait-for-restart! [root next-at config]
+  (loop []
+    (cond
+      (supervision-stopped? root) :stopped
+      (>= (System/currentTimeMillis) (long next-at)) :due
+      :else
+      (let [remaining (- (long next-at) (System/currentTimeMillis))]
+        (Thread/sleep (max 1 (min (long (:poll-ms config)) remaining)))
+        (recur)))))
+
+(defn stop-project-dashboard! [root]
+  (let [pid-file (fs/path root ".swarmforge" "pack_web.pid")
+        url-file (fs/path root ".swarmforge" "dashboard-url")
+        pid (when (fs/regular-file? pid-file)
+              (not-empty (str/trim (slurp (str pid-file)))))]
+    (when pid
+      (let [command (:out (process/sh {:continue true}
+                                      "ps" "-p" pid "-o" "command="))]
+        (when (and (str/includes? command "pack_web")
+                   (str/includes? command (str "--serve " root)))
+          (process/sh {:continue true} "kill" "-TERM" pid)
+          (let [deadline (+ (System/currentTimeMillis) 3000)]
+            (loop []
+              (when (and (zero? (:exit (process/sh {:continue true}
+                                                     "kill" "-0" pid)))
+                         (< (System/currentTimeMillis) deadline))
+                (Thread/sleep 100)
+                (recur))))
+          (when (zero? (:exit (process/sh {:continue true}
+                                          "kill" "-0" pid)))
+            (process/sh {:continue true} "kill" "-KILL" pid)
+            (Thread/sleep 100)))))
+    (fs/delete-if-exists pid-file)
+    (fs/delete-if-exists url-file)))
+
+(defn reconcile-open-marker! [root]
+  (let [project (fs/absolutize root)
+        projects-dir (fs/parent project)
+        forge-dir (when projects-dir (fs/parent projects-dir))
+        name (some-> project fs/file-name str)]
+    (when (and name
+               projects-dir
+               (= "projects" (some-> projects-dir fs/file-name str)))
+      (let [file (fs/path forge-dir ".swarmforge" "open-projects")]
+        (when (fs/regular-file? file)
+          (let [names (->> (str/split-lines (slurp (str file)))
+                           (map str/trim)
+                           (remove str/blank?)
+                           vec)
+                remaining (vec (remove #{name} names))]
+            (when (not= names remaining)
+              (let [temporary (fs/path (fs/parent file)
+                                       (str (fs/file-name file)
+                                            ".recovery."
+                                            (current-process-id)
+                                            ".tmp"))]
+                (spit (str temporary)
+                      (apply str (map #(str % "\n") remaining)))
+                (fs/move temporary file {:replace-existing true})))))))))
+
+(defn exhaust-recovery! [root state exit now config]
+  (clear-ready-marker! root)
+  (let [updated (assoc state
+                       :state :exhausted
+                       :reason :restart-limit
+                       :attempts (long (:attempts state))
+                       :max-restarts (recovery-limit state config)
+                       :last-exit exit
+                       :exhausted_at now)]
+    (write-recovery-state! root updated)
+    (println "agent recovery exhausted after"
+             (:attempts updated) "restart attempts")
+    (stop-agent! root)
+    (stop-project-dashboard! root)
+    (reconcile-open-marker! root)
+    updated))
+
+(defn login-required-at-exit? [root]
+  (or (fs/regular-file? (login-required-file root))
+      (claude-login-required? (visible-pane root))))
+
+(defn schedule-recovery! [root state exit config]
+  (clear-ready-marker! root)
+  (let [now (System/currentTimeMillis)]
+    (if (login-required-at-exit? root)
+      {:outcome :login-required
+       :state (record-login-state! root state exit now)}
+      (let [next-attempt (inc (long (or (:attempts state) 0)))
+            limit (recovery-limit state config)]
+        (if (>= (long (or (:attempts state) 0)) limit)
+          {:outcome :exhausted
+           :state (exhaust-recovery! root state exit now config)}
+          (let [delay (backoff-delay-ms next-attempt
+                                        (:base-backoff-ms config)
+                                        (:max-backoff-ms config))
+                next-at (+ now delay)
+                updated (assoc state
+                               :state :backoff
+                               :attempts next-attempt
+                               :max-restarts limit
+                               :backoff-ms delay
+                               :next_restart_at next-at
+                               :last-exit exit)]
+            (write-recovery-state! root updated)
+            (println "agent process exited; restart"
+                     next-attempt "of" limit "in" delay "ms"
+                     (pr-str exit))
+            {:outcome :backoff
+             :state updated
+             :next-restart-at next-at}))))))
+
+(defn launch-new-agent-session! [root command previous-state]
+  (when-not (session? root)
+    (fs/create-dirs (fs/path root ".swarmforge"))
+    (when (and (fs/exists? (socket-file root))
+               (not (fs/regular-file? (socket-file root))))
+      (delete-socket-file! root))
+    (spit (str (socket-file root)) (str (agent-socket root) "\n"))
+    (let [env-loader (fs/path (fs/parent *file*)
+                              "load-project-runtime-env.sh")
+          launcher (fs/path (fs/parent *file*)
+                            "agent-session-launcher.sh")
+          _ (when-not (fs/regular-file? env-loader)
+              (throw (ex-info "Project runtime environment loader not found"
+                              {:reason :env-loader-missing})))
+          _ (when-not (fs/regular-file? launcher)
+              (throw (ex-info "Agent session launcher not found"
+                              {:reason :launcher-missing})))
+          validation (process/sh {:continue true} "bash" (str env-loader) "--check")
+          _ (when-not (zero? (:exit validation))
+              (let [detail (str/trim (str (:err validation) (:out validation)))
+                    detail (subs detail 0 (min 500 (count detail)))]
+                (throw (ex-info (if (str/blank? detail)
+                                  "Project runtime environment validation failed"
+                                  (str "Project runtime environment validation failed: "
+                                       detail))
+                              {:reason :invalid-runtime-environment
+                               :exit (:exit validation)}))))
+          generation (str (java.util.UUID/randomUUID))
+          now (System/currentTimeMillis)
+          base (if previous-state
+                 (assoc previous-state
+                        :supervisor_pid (current-process-id))
+                 (initial-recovery-state))
+          launching (assoc base
+                           :state :starting
+                           :managed true
+                           :generation generation
+                           :launched_at now
+                           :recovered (pos? (long (or (:attempts base) 0))))
+          _ (write-recovery-state! root launching)
+          _ (fs/delete-if-exists (agent-process-file root))
+          _ (fs/delete-if-exists (agent-exit-file root))
+          _ (clear-ready-marker! root)
+          terminal (normalized-terminal)
+          result (tmux root "new-session" "-d" "-s" session-name
+                       "-c" (str root)
+                       (str "export PATH=" (sq (str (fs/path root ".swarmforge" "bin")
+                                                    ":"
+                                                    (fs/path root "swarmforge" "scripts")
+                                                    ":"
+                                                    (or (System/getenv "PATH") "")))
+                            "; export TERM=" (sq terminal)
+                            "; export SWARMFORGE_TMUX_TERM=" (sq terminal)
+                            "; unset NO_COLOR"
+                            "; exec bash " (sq (str launcher)) " "
+                            (sq (str env-loader)) " "
+                            (sq command) " "
+                            (sq generation) " "
+                            (sq (str (fs/path root ".swarmforge")))))]
+      (when-not (zero? (:exit result))
+        (clear-supervision-state! root)
+        (throw (ex-info "Could not start the persistent agent session"
+                        {:reason :session-start-failed
+                         :exit (:exit result)})))))
+  (name-agent-window! root)
+  (when (supervision-stopped? root)
+    (stop-agent! root))
+  (recovery-state root))
+
+(defn quick-session-state! [root]
+  (let [text (or (visible-pane root) "")]
+    (cond
+      (fs/regular-file? (agent-exit-file root)) :exited
+      (claude-login-required? text) :login-required
+      (ready? root (some-> (pending-request root) :id)) :ready
+      (busy? text) :busy
+      :else (settle-agent-session-state! root))))
+
+(defn settle-new-session! [root state]
+  (let [settlement (if (supervision-stopped? root)
+                     :stopped
+                     (quick-session-state! root))
+        now (System/currentTimeMillis)]
+    (cond
+      (= :stopped settlement)
+      (do
+        (stop-agent! root)
+        (let [stopped (assoc state :state :stopped :stopped_at now)]
+          (write-recovery-state! root stopped)
+          {:outcome :stopped :state stopped}))
+
+      (= :ready settlement)
+      {:outcome :ready
+       :state (record-ready-state! root state now (recovery-config))}
+
+      (= :login-required settlement)
+      {:outcome :login-required
+       :state (record-login-state! root state nil now)}
+
+      (= :busy settlement)
+      (let [busy (assoc state :state :supervising :last_activity_at now)]
+        (write-recovery-state! root busy)
+        {:outcome :busy :state busy})
+
+      :else
+      (let [_ (stop-agent! root)
+            exit (or (exit-for-state root state)
+                     {:cause (if (= :exited settlement)
+                               :exited
+                               :startup-unready)
+                      :process-pid (:pid (matching-process root state))})]
+        {:outcome :exited :state state :exit exit}))))
+
+(defn start-agent-session! [root command]
+  (name-agent-window! root)
+  (let [existing? (session? root)]
+    (if-not existing?
+      (let [launched
+            (try
+              (launch-new-agent-session! root command nil)
+              (catch clojure.lang.ExceptionInfo error
+                (exit! 1 (ex-message error))))]
+        (if (= :stopped (:state launched))
+          :stopped
+          (let [settled (settle-new-session! root launched)
+                state (:state settled)]
+            (if (#{:ready :login-required :busy} (:outcome settled))
+              (:outcome settled)
+              (do
+                (clear-supervision-state! root)
+                (exit! 1 "Agent session did not become ready"
+                        (when-let [exit (:exit settled)]
+                          (pr-str exit))))))))
+      (let [state (assoc (initial-recovery-state) :managed false)
+            settled (settle-new-session! root state)]
+        (if (#{:ready :login-required :busy} (:outcome settled))
+          (:outcome settled)
+          (do
+            (clear-supervision-state! root)
+            (exit! 1 "Agent session did not become ready"
+                    (when-let [exit (:exit settled)]
+                      (pr-str exit)))))))))
+
+(defn supervised? [root]
+  (let [state (recovery-state root)]
+    (and state
+         (= (current-process-id) (:supervisor_pid state))
+         (not= :exhausted (:state state))
+         (not= :stopped (:state state)))))
+
+(defn launch-recovered-session! [root command state]
+  (when (session? root)
+    ;; The persistent launcher deliberately outlives the child. Replace that
+    ;; shell only after the backoff delay has elapsed.
+    (stop-agent! root))
+  (let [launched
+        (try
+          (launch-new-agent-session! root command state)
+          (catch clojure.lang.ExceptionInfo error
+            (write-recovery-state!
+             root
+             (assoc state
+                    :state :supervising
+                    :last-exit (cond-> {:cause (:reason (ex-data error))}
+                                 (:exit (ex-data error))
+                                 (assoc :exit-status (:exit (ex-data error))))))
+            nil))]
+    (cond
+      (nil? launched)
+      {:outcome :exited
+       :state (or (recovery-state root) state)
+       :exit (or (:last-exit (recovery-state root))
+                 {:cause :session-start-failed})}
+
+      (= :stopped (:state launched))
+      {:outcome :stopped :state launched}
+
+      :else
+      (settle-new-session! root launched))))
+
+(defn recover-agent! [root command state exit config]
+  (loop [current-state state
+         current-exit exit]
+    (let [scheduled (schedule-recovery! root current-state current-exit config)]
+      (case (:outcome scheduled)
+        :login-required scheduled
+        :exhausted scheduled
+        :backoff
+        (case (wait-for-restart! root (:next-restart-at scheduled) config)
+          :stopped
+          (let [stopped (assoc (:state scheduled)
+                               :state :stopped
+                               :stopped_at (System/currentTimeMillis))]
+            (write-recovery-state! root stopped)
+            {:outcome :stopped :state stopped})
+
+          :due
+          (let [launched (launch-recovered-session! root command
+                                                    (:state scheduled))]
+            (if (= :exited (:outcome launched))
+              (recur (:state launched) (:exit launched))
+              launched)))))))
+
+(defn supervise-agent! [root command]
+  (let [state (recovery-state root)]
+    (when (session? root)
+      ;; A new runner invocation may adopt a persistent session whose window
+      ;; options were changed while it was attached.
+      (name-agent-window! root))
+    (cond
+      (supervision-stopped? root)
+      (let [stopped (assoc state
+                           :state :stopped
+                           :stopped_at (System/currentTimeMillis))]
+        (write-recovery-state! root stopped)
+        {:outcome :stopped :state stopped})
+
+      :else
+      (if-let [exit (observed-exit root state)]
+        (recover-agent! root command state exit (recovery-config))
+        (let [settled (settle-new-session! root state)]
+          (if (= :exited (:outcome settled))
+            (recover-agent! root command (:state settled) (:exit settled)
+                            (recovery-config))
+            settled))))))
 
 (defn wait-until-ready! [root timeout-ms]
   (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
@@ -1220,12 +1760,28 @@
                (or (:stage-wake-origin-id state) (:id request))))))
 
 (defn run-once! [root agent-command options]
-  (resume-stage-wake-deliveries! root)
   (reconcile-request-lifecycles! root)
-  (let [settlement (start-agent-session! root agent-command)]
-    (if (= :login-required settlement)
-      (println "work requests are held until Claude login completes")
-      (if-let [request (pending-request root)]
+  (let [supervision
+        (if (supervised? root)
+          (supervise-agent! root agent-command)
+          {:outcome (start-agent-session! root agent-command)})
+        outcome (:outcome supervision)]
+    (cond
+      (= :login-required outcome)
+      (do
+        (println "work requests are held until Claude login completes")
+        :login-required)
+
+      (= :stopped outcome)
+      :stopped
+
+      (= :exhausted outcome)
+      :exhausted
+
+      :else
+      (do
+        (resume-stage-wake-deliveries! root)
+        (if-let [request (pending-request root)]
         (let [id (:id request)
               state (delivery-state root id)
               kind (request-delivery-kind root request)]
@@ -1309,7 +1865,8 @@
                   (println "delivered" id))
                 (println "paste did not submit; the next pass will submit it:"
                          id)))))
-        (println "no pending requests")))))
+          (println "no pending requests"))
+        (or outcome :ready)))))
 
 (defn -main [& args]
   (let [options (parse-args args)]
@@ -1320,14 +1877,19 @@
         (if (:stop options)
           (stop! root)
           (if (:stop-agent options)
-            (stop-agent! root)
+            (do
+              (mark-supervision-stopped! root)
+              (stop-agent! root)
+              (clear-login-required! root))
           (let [agent-command (or (:agent-command options)
                                   (not-empty (System/getenv "SWARMFORGE_AGENT_COMMAND"))
                                   (default-agent-command root))]
             (fs/create-dirs (fs/path root ".swarmforge"))
+            (clear-supervision-stopped! root)
             (spit (str (pid-file root))
                   (str (.pid (java.lang.ProcessHandle/current)) "\n"))
-            (let [dashboard (ensure-dashboard! root options)]
+            (let [runner-pid (str (.pid (java.lang.ProcessHandle/current)))
+                  dashboard (ensure-dashboard! root options)]
               (.addShutdownHook
                (Runtime/getRuntime)
                (Thread.
@@ -1336,13 +1898,15 @@
                     (process/destroy-tree dashboard)
                     (fs/delete-if-exists
                      (fs/path root ".swarmforge" "pack_web.pid")))
-                  (fs/delete-if-exists (pid-file root)))))
+                  (when (= runner-pid (running-pid root))
+                    (fs/delete-if-exists (pid-file root))))))
               (if (:once options)
                 (run-once! root agent-command options)
                 (loop []
-                  (run-once! root agent-command options)
-                  (Thread/sleep (* 1000 (:interval options)))
-                  (recur)))))))))))
+                  (when-not (= :exhausted
+                               (run-once! root agent-command options))
+                    (Thread/sleep (* 1000 (:interval options)))
+                    (recur))))))))))))
 
 (when (= (str *file*) (System/getProperty "babashka.file"))
   (apply -main *command-line-args*))

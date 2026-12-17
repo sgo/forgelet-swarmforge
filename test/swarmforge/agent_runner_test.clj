@@ -1,5 +1,8 @@
 (ns swarmforge.agent-runner-test
   (:require [babashka.fs :as fs]
+            [babashka.process :as bp]
+            [clojure.edn :as edn]
+            [clojure.java.shell :as sh]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
 
@@ -1221,3 +1224,302 @@
       (is (= "req-a" (:id (agent-runner/pending-request root))))
       (finally
         (fs/delete-tree root)))))
+
+(def repo-root (fs/cwd))
+
+(defn recovery-project []
+  (let [forge (fs/create-temp-dir {:dir "/tmp" :prefix "sf-agent-recovery."})
+        project (fs/path forge "projects" "agent")]
+    (write-file (fs/path project ".swarmforge" "single-agent") "agent\n")
+    {:forge forge :project project}))
+
+(defn fake-agent-script! [project body]
+  (let [script (fs/path project ".swarmforge" "fake-agent.sh")]
+    (write-file script (str "#!/bin/sh\nset -u\n" body))
+    (fs/set-posix-file-permissions script "rwxr-xr-x")
+    script))
+
+(defn recovery-run-once! [project script extra-env]
+  (let [config
+        {:max-restarts
+         (parse-long (get extra-env "SWARMFORGE_AGENT_RECOVERY_LIMIT" "5"))
+         :base-backoff-ms
+         (parse-long (get extra-env "SWARMFORGE_AGENT_RECOVERY_BASE_MS" "20"))
+         :max-backoff-ms
+         (parse-long (get extra-env "SWARMFORGE_AGENT_RECOVERY_MAX_MS" "40"))
+         :stable-ms
+         (parse-long (get extra-env "SWARMFORGE_AGENT_RECOVERY_STABLE_MS"
+                          "300000"))
+         :poll-ms
+         (parse-long (get extra-env "SWARMFORGE_AGENT_RECOVERY_POLL_MS" "10"))}
+        output
+        (binding [*file* (str (fs/path repo-root "swarmforge" "scripts"
+                                          "agent-runner.bb"))
+                  agent-runner/*recovery-config* config]
+          (with-out-str
+            (agent-runner/run-once!
+             project (str "bash " script)
+             {:interval 1
+              :idle-nudge-seconds 300
+              :nudge-cooldown-seconds 900})))]
+    {:exit 0 :out output :err ""}))
+
+(defn wait-until [predicate timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (cond
+        (predicate) true
+        (>= (System/currentTimeMillis) deadline) false
+        :else
+        (do
+          (Thread/sleep 25)
+          (recur))))))
+
+(defn read-recovery-state [project]
+  (let [file (fs/path project ".swarmforge" "agent-recovery.edn")]
+    (when (fs/regular-file? file)
+      (edn/read-string (slurp (str file))))))
+
+(defn launch-pids [project]
+  (let [file (fs/path project ".swarmforge" "launches.log")]
+    (if (fs/regular-file? file)
+      (->> (str/split-lines (slurp (str file)))
+           (remove str/blank?)
+           (mapv parse-long))
+      [])))
+
+(defn kill-agent-process! [project]
+  (let [pid (last (launch-pids project))]
+    (is (some? pid))
+    (is (zero? (:exit (sh/sh "kill" "-TERM" (str pid))))))
+  (is (wait-until
+       #(fs/regular-file? (fs/path project ".swarmforge" "agent-exit.edn"))
+       3000)))
+
+(defn stop-recovery-project! [project]
+  (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts" "agent-runner.bb"))
+         "--root" (str project) "--stop")
+  (sh/sh "tmux" "-S" (str (fs/path project ".swarmforge" "agent-tmux.sock"))
+         "kill-server"))
+
+(def read-and-loop-agent
+  (str "mkdir -p .swarmforge\n"
+       "printf '%s\\n' \"$$\" >> .swarmforge/launches.log\n"
+       "printf '<<AGENT READY>>\\n'\n"
+       "while IFS= read -r line; do\n"
+       "  printf '%s\\n' \"$line\" >> .swarmforge/agent-input.log\n"
+       "  printf '<<AGENT READY>>\\n'\n"
+       "done\n"))
+
+(deftest recovery-preserves-pending-and-in-flight-deliveries
+  (let [{:keys [forge project]} (recovery-project)
+        script (fake-agent-script! project read-and-loop-agent)
+        sentinel (fs/path project "project-state.txt")
+        input-log (fs/path project ".swarmforge" "agent-input.log")
+        in-flight "req-promote-task-recovery-inflight"
+        queued "req-promote-task-recovery-queued"]
+    (try
+      (write-file sentinel "same project state\n")
+      (pack-dashboard-request/create-routed-card!
+       project in-flight "recovery-inflight" "task-recovery-inflight"
+       "In-flight recovery fixture\n")
+      (let [first-run (recovery-run-once! project script {})]
+        (is (zero? (:exit first-run)) (:err first-run))
+        (is (wait-until
+             #(and (fs/regular-file? input-log)
+                   (str/includes? (slurp (str input-log))
+                                  (str "[system " in-flight "]")))
+             3000)))
+      (is (agent-runner/delivery-confirmed?
+           (agent-runner/delivery-state project in-flight)))
+      (is (= 1 (count (launch-pids project))))
+      (let [initial-pid (last (launch-pids project))]
+        (pack-dashboard-request/create-routed-card!
+         project queued "recovery-queued" "task-recovery-queued"
+         "Queued recovery fixture\n")
+        (kill-agent-process! project)
+        (let [recovered (recovery-run-once! project script {})]
+          (is (zero? (:exit recovered)) (:err recovered)))
+        (is (wait-until
+             #(and (fs/regular-file? input-log)
+                   (str/includes? (slurp (str input-log))
+                                  (str "[system " queued "]")))
+             3000))
+        (is (= 2 (count (launch-pids project))))
+        (is (not= initial-pid (last (launch-pids project))))
+        (is (= "same project state\n" (slurp (str sentinel))))
+        (is (= :supervising (:state (read-recovery-state project))))
+        (is (= in-flight (:id (first
+                               (filter #(= in-flight (:id %))
+                                       (map agent-runner/parse-request
+                                            (agent-runner/request-files project)))))))
+        (is (agent-runner/delivery-confirmed?
+             (agent-runner/delivery-state project queued)))
+        (is (agent-runner/session? project))
+        (is (agent-runner/ready? project))
+        (is (:delivery-submitted-at
+             (agent-runner/delivery-state project in-flight))
+            "the in-flight delivery state survives recovery"))
+      (let [before (slurp (str input-log))
+            repeated (recovery-run-once! project script {})]
+        (is (zero? (:exit repeated)) (:err repeated))
+        (is (= before (slurp (str input-log)))
+            "recovery and later passes do not redeliver either request")
+        (testing "each request identity appears exactly once in the agent input"
+          (is (= 1 (count (re-seq
+                           (re-pattern (str "(?m)^\\[system "
+                                            (java.util.regex.Pattern/quote in-flight)
+                                            "\\]"))
+                           (slurp (str input-log))))))
+          (is (= 1 (count (re-seq
+                           (re-pattern (str "(?m)^\\[system "
+                                            (java.util.regex.Pattern/quote queued)
+                                            "\\]"))
+                           (slurp (str input-log))))))))
+      (finally
+        (stop-recovery-project! project)
+        (fs/delete-tree forge)))))
+
+(deftest recovery-backoff-is-capped-and-exhaustion-is-machine-readable
+  (let [{:keys [forge project]} (recovery-project)
+        secret "AGENT_TRANSCRIPT_SECRET_DO_NOT_COPY"
+        script (fake-agent-script! project
+                                   (str "printf '%s\\n' " secret "\n"
+                                        "printf '%s\\n' \"$$\" >> .swarmforge/launches.log\n"
+                                        "printf '<<AGENT READY>>\\n'\n"
+                                        "while :; do sleep 1; done\n"))
+        open-file (fs/path forge ".swarmforge" "open-projects")
+        fake-dashboard-script
+        (fs/path forge "swarmforge" "scripts" "pack_web.bb")
+        _ (write-file fake-dashboard-script
+                      "#!/usr/bin/env bb\n(Thread/sleep 60000)\n")
+        dashboard (bp/process {:out :string :err :string}
+                              "bb" (str fake-dashboard-script)
+                              "--serve" (str project))]
+    (write-file open-file "other\nagent\n")
+    (write-file (fs/path project ".swarmforge/pack_web.pid")
+                (str (.pid (:proc dashboard)) "\n"))
+    (write-file (fs/path project ".swarmforge/dashboard-url")
+                "http://127.0.0.1:1\n")
+    (try
+      (is (zero? (:exit (recovery-run-once!
+                         project script
+                         {"SWARMFORGE_AGENT_RECOVERY_LIMIT" "2"}))))
+      (kill-agent-process! project)
+      (is (zero? (:exit (recovery-run-once!
+                         project script
+                         {"SWARMFORGE_AGENT_RECOVERY_LIMIT" "2"}))))
+      (is (= 1 (:attempts (read-recovery-state project))))
+      (is (= 20 (:backoff-ms (read-recovery-state project))))
+      (kill-agent-process! project)
+      (is (zero? (:exit (recovery-run-once!
+                         project script
+                         {"SWARMFORGE_AGENT_RECOVERY_LIMIT" "2"}))))
+      (is (= 2 (:attempts (read-recovery-state project))))
+      (is (= 40 (:backoff-ms (read-recovery-state project))))
+      (kill-agent-process! project)
+      (let [exhausted (recovery-run-once!
+                       project script
+                       {"SWARMFORGE_AGENT_RECOVERY_LIMIT" "2"})
+            state (read-recovery-state project)]
+        (is (zero? (:exit exhausted)) (:err exhausted))
+        (is (= :exhausted (:state state)))
+        (is (= :restart-limit (:reason state)))
+        (is (= 2 (:attempts state)))
+        (is (= 2 (:max-restarts state)))
+        (is (= :nonzero-exit (get-in state [:last-exit :cause])))
+        (is (integer? (get-in state [:last-exit :exit-status])))
+        (is (integer? (get-in state [:last-exit :process-pid])))
+        (is (= ["other"] (str/split-lines (slurp (str open-file)))))
+        (is (not (agent-runner/session? project)))
+        (is (not (fs/exists?
+                  (fs/path project ".swarmforge" "agent-ready.edn"))))
+        (is (wait-until #(not (.isAlive (:proc dashboard))) 3000))
+        (doseq [file ["agent-recovery.edn"
+                      "agent-exit.edn"
+                      "agent-process.edn"]]
+          (let [path (fs/path project ".swarmforge" file)]
+            (is (fs/regular-file? path))
+            (is (not (str/includes? (slurp (str path)) secret))
+                (str file " copied agent transcript text"))))
+        (is (not (str/includes? (str (:out exhausted) (:err exhausted))
+                                secret))))
+      (finally
+        (when (.isAlive (:proc dashboard))
+          (.destroyForcibly (:proc dashboard)))
+        (stop-recovery-project! project)
+        (fs/delete-tree forge)))))
+
+(deftest close-during-recovery-backoff-never-respawns-the-agent
+  (let [{:keys [forge project]} (recovery-project)
+        script (fake-agent-script! project
+                                   (str "printf '%s\\n' \"$$\" >> .swarmforge/launches.log\n"
+                                        "printf '<<AGENT READY>>\\n'\n"
+                                        "while :; do sleep 1; done\n"))
+        runner (bp/process
+                {:dir (str project) :out :string :err :string}
+                "env"
+                "SWARMFORGE_AGENT_RECOVERY_BASE_MS=3000"
+                "SWARMFORGE_AGENT_RECOVERY_MAX_MS=3000"
+                "SWARMFORGE_AGENT_RECOVERY_POLL_MS=20"
+                "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                                    "agent-runner.bb"))
+                "--root" (str project)
+                "--no-serve" "--interval" "1"
+                "--agent-command" (str "bash " script))]
+    (try
+      (is (wait-until
+           #(and (= 1 (count (launch-pids project)))
+                 (= :supervising (:state (read-recovery-state project)))
+                 (fs/regular-file?
+                  (fs/path project ".swarmforge" "agent-ready.edn")))
+           5000))
+      (kill-agent-process! project)
+      (is (wait-until
+           #(= :backoff (:state (read-recovery-state project)))
+           5000))
+      (let [stopped
+            (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                                      "agent-runner.bb"))
+                   "--root" (str project) "--stop")]
+        (is (zero? (:exit stopped)) (:err stopped)))
+      (is (wait-until #(not (.isAlive (:proc runner))) 3000))
+      (Thread/sleep 3300)
+      (is (= 1 (count (launch-pids project)))
+          "the supervisor was stopped before its scheduled restart")
+      (is (not (agent-runner/session? project)))
+      (is (fs/regular-file?
+           (fs/path project ".swarmforge" "agent-supervision.stop")))
+      (finally
+        (when (.isAlive (:proc runner))
+          (.destroyForcibly (:proc runner)))
+        (stop-recovery-project! project)
+        (fs/delete-tree forge)))))
+
+(deftest login-required-is-held-after-the-agent-process-exits
+  (let [{:keys [forge project]} (recovery-project)
+        script (fake-agent-script! project
+                                   (str "printf '%s\\n' \"$$\" >> .swarmforge/launches.log\n"
+                                        "printf '❯ Try \"fix the test\"\\n'\n"
+                                        "printf '  Not logged in · run /login\\n'\n"
+                                        "while :; do sleep 1; done\n"))]
+    (try
+      (let [first-run (recovery-run-once! project script {})]
+        (is (zero? (:exit first-run)) (:err first-run))
+        (is (= :held-login-required
+               (:state (read-recovery-state project))))
+        (is (fs/regular-file? (agent-runner/login-required-file project)))
+        (is (= 1 (count (launch-pids project))))
+        (kill-agent-process! project)
+        (let [held (recovery-run-once! project script {})
+              state (read-recovery-state project)]
+          (is (zero? (:exit held)) (:err held))
+          (is (str/includes? (:out held)
+                             "work requests are held until Claude login completes"))
+          (is (= :held-login-required (:state state)))
+          (is (nil? (:backoff-ms state)))
+          (is (= 1 (count (launch-pids project)))
+              "exit while logged out does not enter the crash/restart loop")))
+      (finally
+        (stop-recovery-project! project)
+        (fs/delete-tree forge)))))

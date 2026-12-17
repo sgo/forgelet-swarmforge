@@ -6041,6 +6041,112 @@
           (run {:dir root :ok? false} "tmux" "-S" (str agent-socket)
                "kill-server"))))))
 
+(deftest a-composed-single-agent-recovers-in-place-and-passes-health
+  ;; Given an app-opened single-agent project
+  ;; When its agent exits after initial readiness
+  ;; Then the same relay recovers a ready agent, health succeeds and Close wins
+  (let [root (tmp-dir)
+        project (fs/path root "projects/agent")
+        runtime-socket (fs/path project ".swarmforge/runtime-tmux.sock")
+        agent-socket (fs/path project ".swarmforge/agent-tmux.sock")
+        launch-log (fs/path project ".swarmforge/launches.log")
+        ready-file (fs/path project ".swarmforge/agent-ready.edn")
+        process-file (fs/path project ".swarmforge/agent-process.edn")
+        fake (fs/path project ".swarmforge/fake-recovering-agent.sh")
+        open-env {"SWARMFORGE_AGENT_RECOVERY_BASE_MS" "100"
+                  "SWARMFORGE_AGENT_RECOVERY_MAX_MS" "200"
+                  "SWARMFORGE_AGENT_RECOVERY_POLL_MS" "20"
+                  "SWARMFORGE_PREVENT_SLEEP" "0"
+                  "SWARMFORGE_RUNTIME_READY_TIMEOUT_MS" "15000"}
+        wait-until
+        (fn [predicate timeout-ms]
+          (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+            (loop []
+              (cond
+                (predicate) true
+                (>= (System/currentTimeMillis) deadline) false
+                :else
+                (do
+                  (Thread/sleep 50)
+                  (recur))))))
+        launch-count
+        (fn []
+          (if (fs/regular-file? launch-log)
+            (count (remove str/blank?
+                           (str/split-lines (slurp (str launch-log)))))
+            0))]
+    (try
+      (seed-mini-forge! root)
+      (use-full-forge-scripts! root)
+      (write-file (fs/path project ".swarmforge/single-agent") "agent\n")
+      (write-file (fs/path project ".swarmforge/roles.tsv")
+                  (format "agent\tmaster\t%s\tswarmforge-agent\tAgent\tcodex\ttask\n"
+                          project))
+      (write-file fake
+                  (str "#!/bin/sh\nset -u\n"
+                       "printf '%s\\n' \"$$\" >> .swarmforge/launches.log\n"
+                       "printf '<<AGENT READY>>\\n'\n"
+                       "while IFS= read -r line; do printf '<<AGENT READY>>\\n'; done\n"))
+      (fs/set-posix-file-permissions fake "rwxr-xr-x")
+      (init-project-git! project)
+      (let [opened
+            (pack-web-env
+             root
+             (assoc open-env "SWARMFORGE_AGENT_COMMAND"
+                    (str "bash " fake))
+             "--test-open-project" (str root) "agent")
+            initial-process (edn/read-string
+                             (slurp (str process-file)))
+            runtime-session-before
+            (:out (run {:dir root} "tmux" "-S" (str runtime-socket)
+                       "list-sessions" "-F" "#{session_created}"))]
+        (is (zero? (:exit opened)) (:err opened))
+        (is (= 1 (launch-count)))
+        (is (= ["swarmforge-runtime"] (tmux-sessions runtime-socket)))
+        (is (= ["swarmforge-agent"] (tmux-sessions agent-socket)))
+        (is (fs/regular-file? ready-file))
+        (is (zero? (:exit
+                    (run {:dir root}
+                         "kill" "-TERM" (str (:pid initial-process))))))
+        (is (wait-until
+             #(and (= 2 (launch-count))
+                   (fs/regular-file? ready-file)
+                   (not= (:pid initial-process)
+                         (:pid (edn/read-string (slurp (str process-file))))))
+             15000))
+        (is (= runtime-session-before
+               (:out (run {:dir root} "tmux" "-S" (str runtime-socket)
+                          "list-sessions" "-F" "#{session_created}")))
+            "recovery keeps the project relay session")
+        (is (= ["swarmforge-runtime"] (tmux-sessions runtime-socket)))
+        (is (= ["swarmforge-agent"] (tmux-sessions agent-socket)))
+        (is (str/includes?
+             (:out (run {:dir root} "tmux" "-S" (str agent-socket)
+                        "capture-pane" "-p" "-J" "-t" "swarmforge-agent"))
+             "<<AGENT READY>>"))
+        (let [health (run {:dir root}
+                          (script "swarmforge.bb")
+                          "--health-project" (str root) "agent")]
+          (is (zero? (:exit health)) (:err health))
+          (is (str/includes? (:out health) "healthy")))
+        (let [closed (pack-web-env root {}
+                                   "--test-close-project" (str root) "agent")
+              open-file (fs/path root ".swarmforge/open-projects")]
+          (is (zero? (:exit closed)) (:err closed))
+          (is (= [] (tmux-sessions runtime-socket)))
+          (is (= [] (tmux-sessions agent-socket)))
+          (is (not (fs/exists? ready-file)))
+          (is (not (str/includes? (slurp (str open-file)) "agent")))))
+      (finally
+        (run {:dir root :ok? false} (script "pack_web.sh")
+             "--test-close-project" (str root) "agent")
+        (when (fs/exists? runtime-socket)
+          (run {:dir root :ok? false} "tmux" "-S" (str runtime-socket)
+               "kill-server"))
+        (when (fs/exists? agent-socket)
+          (run {:dir root :ok? false} "tmux" "-S" (str agent-socket)
+               "kill-server"))))))
+
 (deftest a-failed-single-agent-start-leaves-the-project-closed
   ;; Given a project whose agent runner exits immediately
   ;; When the forge tries to open it

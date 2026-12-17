@@ -313,9 +313,22 @@ for tests and recovery. The runner never creates a worktree or a handoff. The
 attached tmux window is named for the project, with automatic renaming disabled,
 so its status line reads
 `swarmforg0:<project>` rather than `swarmforg0:codex`.
-Closing the project stops both the relay and the `swarmforge-agent` session;
-`agent-runner.bb --stop-agent` stops only the agent, leaving the phone relay
-running.
+
+The tmux pane runs a persistent launcher shell around each agent child. If the
+child exits unexpectedly after initial readiness, the shell remains to record
+only bounded process and exit facts, while the runner restarts the child with
+capped backoff. Request identities and delivery records are preserved, so a
+queued request is delivered once and an already-submitted request is not
+replayed. A Claude `login-required` state is held instead of becoming a restart
+loop. Recovery has a finite restart budget; exhaustion stops the relay,
+dashboard and agent, removes the project's open marker and leaves the bounded
+cause in `.swarmforge/agent-recovery.edn`.
+
+Closing the project records the stop intent before stopping supervision,
+waits for the runner to end, and only then stops the `swarmforge-agent`
+session. It therefore cannot lose a race with a pending recovery restart.
+`agent-runner.bb --stop-agent` stops only the agent, holding it stopped while
+the phone relay remains running.
 
 MCP-only stage execution is the default for fresh single-agent projects. The
 forge's `swarmforge/mcp-only-projects.conf` is the persistent marker:
@@ -528,8 +541,9 @@ long-lived project runner is held in a `swarmforge-runtime` tmux session on that
 project's `.swarmforge/runtime-tmux.sock`; the forge records the project in
 `.swarmforge/open-projects` only after its readiness signals exist. For a
 single-agent project those signals are the project dashboard and
-`swarmforge-agent` session; for a pack they are every session named by its
-generated `sessions.tsv`. The relay identity and log are recorded in the
+`swarmforge-agent` session plus a readiness record that still names a live
+agent process; for a pack they are every session named by its generated
+`sessions.tsv`. The relay identity and log are recorded in the
 project's `.swarmforge/runtime.edn` and `start.log`. A failed start stays closed,
 and opening a project whose relay died replaces that relay rather than treating
 the stale open marker as healthy. Closing removes that project's runtime,
