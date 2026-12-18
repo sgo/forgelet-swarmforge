@@ -78,7 +78,4 @@ Use disposable project and Family roots only. Regressions must prove:
 
 ## Operator acceptance
 
-After release, adopt and complete the preserved
-`publish-object-store-to-private-github` card without product stage records,
-verify its existing pushed hook commit remains intact, and verify
-`key-addressed-object-store` is promoted.
+- owner: operator | environment: released Innersource object-store project | checks: adopt and complete the preserved publish-object-store-to-private-github card without product stage records, verify its pushed hook commit remains intact, and verify key-addressed-object-store is promoted | status: pending

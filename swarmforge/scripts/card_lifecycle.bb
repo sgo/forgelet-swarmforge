@@ -25,11 +25,14 @@
 (defn single-agent? [root]
   (fs/regular-file? (fs/path root ".swarmforge" "single-agent")))
 
+(defn existing-stages-file [root]
+  (some #(when (fs/regular-file? %) %)
+        [(fs/path root "stages.edn")
+         (fs/path root ".swarmforge" "stages.edn")
+         (fs/path root "swarmforge" "stages.edn")]))
+
 (defn stages-file [root]
-  (or (some #(when (fs/regular-file? %) %)
-            [(fs/path root "stages.edn")
-             (fs/path root ".swarmforge" "stages.edn")
-             (fs/path root "swarmforge" "stages.edn")])
+  (or (existing-stages-file root)
       (fail! "No stages.edn in the project" {:reason :stages-missing})))
 
 (defn load-config [root]
@@ -118,9 +121,11 @@
 
 (defn with-state-lock
   ([root f]
-   (let [config (load-config root)
-         task (:task config)]
-     (with-state-lock root task f)))
+   (if-let [_ (existing-stages-file root)]
+     (let [config (load-config root)
+           task (:task config)]
+       (with-state-lock root task f))
+     (f)))
   ([root task f]
    (if (state-lock-held? root task)
      (f)
@@ -412,9 +417,20 @@
 
 (defn preparation-for-card [root card]
   (if (single-agent? root)
-    (let [config (load-config root)]
-      {:config config
-       :binding (approved-administrative-binding root config card)})
+    (if (existing-stages-file root)
+      (let [config (load-config root)]
+        {:config config
+         :binding (approved-administrative-binding root config card)})
+      (let [administration-declared?
+            (some #(or (contains? % :administrative-policy)
+                       (contains? % :approved-administrative-policy)
+                       (contains? % :approved-administrative-policy-digest))
+                  (proposals-for-card root card))]
+        (when administration-declared?
+          ;; Let the normal validation produce the bounded stages-missing
+          ;; explanation; a waiver is never valid without a stage contract.
+          (load-config root))
+        {:config nil :binding nil}))
     {:config nil :binding nil}))
 
 (defn validate-card-binding! [root card]
@@ -481,20 +497,22 @@
 
 (defn bind-promoted-card! [root card]
   (when (single-agent? root)
-    (with-state-lock
-     root
-     (fn []
-       (let [config (load-config root)
-             active (active-card root config)]
-         (when-not (same-card? card active)
-           (fail! (str "Promoted card " (:name card)
-                       " does not match the active board card")
-                  {:reason :promoted-card-mismatch}))
-         (let [state (load-state root (:task config))
-               preparation (preparation-for-card root active)
-               bound (bind-card-state root config state active preparation)]
-           (save-state! root (:task config) bound)
-           bound))))))
+    (if-not (existing-stages-file root)
+      (preparation-for-card root card)
+      (with-state-lock
+       root
+       (fn []
+         (let [config (load-config root)
+               active (active-card root config)]
+           (when-not (same-card? card active)
+             (fail! (str "Promoted card " (:name card)
+                         " does not match the active board card")
+                    {:reason :promoted-card-mismatch}))
+           (let [state (load-state root (:task config))
+                 preparation (preparation-for-card root active)
+                 bound (bind-card-state root config state active preparation)]
+             (save-state! root (:task config) bound)
+             bound)))))))
 
 (defn adopt-active-card! [root]
   (when-not (single-agent? root)
