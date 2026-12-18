@@ -105,6 +105,8 @@ header.top h1{margin:0;font-size:15px}.meta{color:var(--muted);font-size:12px}.m
 .wif-therm[data-heat="5"] .bar:nth-child(-n+5),
 .wif-therm[data-heat="6"] .bar:nth-child(-n+6){background:var(--green)}
 .ts-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}.ts-head h2{margin:0;flex:1}
+.chat-tools{display:flex;gap:6px;align-items:center;margin-bottom:6px}
+.chat-tools select{flex:1;min-width:0;border:1px solid #c6cbc5;border-radius:6px;padding:4px 6px;font:inherit;font-size:11px;background:#fff}
 .history{flex:1;min-height:0;background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px;overflow:auto;display:flex;flex-direction:column;gap:8px;font-size:11px}
 .att-row input[type=text]{flex:1;min-width:8rem;border:1px solid #c6cbc5;border-radius:6px;padding:4px 6px;font:inherit;font-size:11px}
 .bubble-you{border-left:3px solid #6b7c72;padding-left:8px;white-space:pre-wrap}
@@ -187,6 +189,10 @@ header.top h1{margin:0;font-size:15px}.meta{color:var(--muted);font-size:12px}.m
         <div class="ts-head">
           <h2 id="master-title">Master</h2>
           <button class="btn btn-sm" type="button" id="btn-open-master-rail">Open</button>
+        </div>
+        <div class="chat-tools">
+          <select id="chat-conversation" aria-label="Conversation"></select>
+          <button class="btn btn-sm" type="button" id="chat-older" hidden>Older</button>
         </div>
         <div class="history" id="chat-history"></div>
         <div class="composer">
@@ -952,6 +958,7 @@ const refreshMetrics = {
   mutationRefreshes: 0,
   focusRefreshes: 0,
   reconnectRefreshes: 0,
+  chatReads: 0,
   malformedEtags: 0
 };
 window.__swarmRefreshMetrics = refreshMetrics;
@@ -959,6 +966,12 @@ window.__swarmRefreshMetrics = refreshMetrics;
 let stateEtag = "";
 let stateBody = "";
 let lastState = null;
+let selectedChatKey = "";
+let selectedChat = null;
+let chatPage = null;
+let chatPageRevision = "";
+let chatPageInFlight = null;
+let chatPageQueued = false;
 let hasRenderedState = false;
 let refreshInFlight = null;
 let queuedRefresh = false;
@@ -1057,6 +1070,8 @@ async function readStateOnce(conditional = true, retryEmpty = true) {
       renderBoard(data);
       renderAttention(data);
       renderWork(data);
+      syncChatConversation(data);
+      await refreshSelectedChatPage(false);
       renderChat(data);
       stateBody = text;
     } catch (_) {
@@ -1502,9 +1517,202 @@ function pendingChatId(items) {
   return pending.length ? pending[pending.length - 1].id : "";
 }
 
+function chatConversationKey(item) {
+  return String((item && item.source_class) || "") + "\u0000" +
+    String((item && item.thread_id) || "");
+}
+
+function chatConversationLabel(item) {
+  const labels = {
+    lieutenant: "Lieutenant",
+    project: "Project",
+    clarification: "Clarification",
+    proposal: "Proposal",
+    report: "Report",
+    direct: "Direct"
+  };
+  const label = labels[item.source_class] || item.source_class || "Conversation";
+  const count = item.turn_count ? " · " + item.turn_count + " turns" : "";
+  const pending = item.pending ? " · pending" : "";
+  return label + " · " + item.thread_id + count + pending;
+}
+
+function mergeChatTurns(...groups) {
+  const byId = new Map();
+  groups.forEach((group) => {
+    (group || []).forEach((item) => {
+      if (item && item.id) byId.set(item.id, item);
+    });
+  });
+  return [...byId.values()].sort((a, b) => {
+    const at = String(a.created_at || "");
+    const bt = String(b.created_at || "");
+    if (at !== bt) return at < bt ? -1 : 1;
+    return String(a.id || "") < String(b.id || "") ? -1 : 1;
+  });
+}
+
+function chatReadUrl(item, cursor, limit = 40) {
+  const query = new URLSearchParams();
+  query.set("chat_thread_id", item.thread_id || "");
+  query.set("chat_class", item.source_class || "lieutenant");
+  query.set("chat_limit", String(limit));
+  if (cursor) query.set("chat_cursor", cursor);
+  return "/api/state?" + query.toString();
+}
+
+function syncChatConversation(data) {
+  const select = $("chat-conversation");
+  const items = (data.chat_conversations || []).filter((item) =>
+    item && item.thread_id && item.source_class
+  );
+  const previousKey = selectedChatKey;
+  select.replaceChildren();
+  items.forEach((item) => {
+    const option = document.createElement("option");
+    option.value = chatConversationKey(item);
+    option.textContent = chatConversationLabel(item);
+    select.appendChild(option);
+  });
+  let current = items.find((item) => chatConversationKey(item) === selectedChatKey);
+  if (!current) {
+    const ordered = [...items].sort((a, b) => {
+      const pending = Number(Boolean(b.pending)) - Number(Boolean(a.pending));
+      if (pending) return pending;
+      const latest = String(b.latest_at || "").localeCompare(String(a.latest_at || ""));
+      if (latest) return latest;
+      return chatConversationKey(a).localeCompare(chatConversationKey(b));
+    });
+    current = ordered[0] || null;
+  }
+  if (!current) {
+    selectedChatKey = "";
+    selectedChat = null;
+    chatPage = null;
+    chatPageRevision = "";
+    select.disabled = true;
+    return;
+  }
+  selectedChatKey = chatConversationKey(current);
+  selectedChat = current;
+  select.value = selectedChatKey;
+  select.disabled = false;
+  if (selectedChatKey !== previousKey) {
+    chatPage = null;
+    chatPageRevision = "";
+  }
+}
+
+function refreshSelectedChatPage(force = false) {
+  if (!selectedChat) {
+    chatPage = null;
+    chatPageRevision = "";
+    return Promise.resolve(false);
+  }
+  if (!force && chatPage && chatPageRevision === selectedChat.revision) {
+    return Promise.resolve(true);
+  }
+  if (chatPageInFlight) {
+    chatPageQueued = true;
+    return chatPageInFlight;
+  }
+  const key = selectedChatKey;
+  const revision = selectedChat.revision;
+  const item = selectedChat;
+  const run = (async () => {
+    refreshMetrics.chatReads += 1;
+    try {
+      const res = await fetch(chatReadUrl(item), {cache: "no-store"});
+      if (!res.ok) {
+        refreshFailure("Chat history is unavailable");
+        return false;
+      }
+      const payload = await res.json();
+      if (key !== selectedChatKey || revision !== (selectedChat && selectedChat.revision)) {
+        chatPageQueued = true;
+        return false;
+      }
+      chatPage = {
+        turns: payload.chat || [],
+        page: payload.chat_page || {},
+        statusLines: payload.lieutenant_status || []
+      };
+      chatPageRevision = revision;
+      renderChat(lastState || payload);
+      return true;
+    } catch (_) {
+      refreshFailure("Chat history is unavailable");
+      return false;
+    }
+  })();
+  chatPageInFlight = run;
+  const cleanup = () => {
+    if (chatPageInFlight === run) chatPageInFlight = null;
+    if (chatPageQueued) {
+      chatPageQueued = false;
+      refreshSelectedChatPage(true);
+    }
+  };
+  run.then(cleanup, cleanup);
+  return run;
+}
+
+async function loadOlderChat() {
+  const item = selectedChat;
+  const page = chatPage && chatPage.page;
+  if (!item || !page || !page.next_cursor) return;
+  const key = selectedChatKey;
+  const revision = chatPageRevision;
+  const history = $("chat-history");
+  const first = history.querySelector("[data-chat-id]");
+  const anchor = first
+    ? {id: first.dataset.chatId, offset: first.offsetTop - history.scrollTop}
+    : null;
+  refreshMetrics.chatReads += 1;
+  try {
+    const res = await fetch(chatReadUrl(item, page.next_cursor), {cache: "no-store"});
+    if (!res.ok) {
+      refreshFailure("Older chat history is unavailable");
+      return;
+    }
+    const payload = await res.json();
+    if (key !== selectedChatKey || revision !== chatPageRevision) {
+      return;
+    }
+    chatPage = {
+      turns: mergeChatTurns(chatPage.turns, payload.chat),
+      page: payload.chat_page || {},
+      statusLines: payload.lieutenant_status || chatPage.statusLines
+    };
+    renderChat(lastState || payload);
+    if (anchor) {
+      const restored = history.querySelector(
+        "[data-chat-id=\"" + anchor.id + "\"]"
+      );
+      if (restored) history.scrollTop = restored.offsetTop - anchor.offset;
+    }
+  } catch (_) {
+    refreshFailure("Older chat history is unavailable");
+  }
+}
+
+function chooseChatConversation(key) {
+  const items = (lastState && lastState.chat_conversations) || [];
+  const item = items.find((candidate) => chatConversationKey(candidate) === key);
+  if (!item) return;
+  selectedChatKey = key;
+  selectedChat = item;
+  chatPage = null;
+  chatPageRevision = "";
+  renderChat(lastState);
+  refreshSelectedChatPage(true);
+}
+
 function renderChat(data) {
   const history = $("chat-history");
-  const items = data.chat || [];
+  const items = chatPage
+    ? mergeChatTurns(chatPage.turns, chatPage.page.pending_turns)
+    : [];
   const pinBottom = chatAtBottom(history);
   const live = {};
   items.forEach((item) => {
@@ -1514,7 +1722,8 @@ function renderChat(data) {
     if (!live[el.dataset.chatId]) el.remove();
   });
   const latestPending = pendingChatId(items);
-  const statusLines = data.lieutenant_status || [];
+  const statusLines = (chatPage && chatPage.statusLines) ||
+    (data && data.lieutenant_status) || [];
   items.forEach((item) => {
     const clarification = item.kind === "clarification";
     const showStatus = !clarification && item.id === latestPending && !item.response;
@@ -1577,6 +1786,8 @@ function renderChat(data) {
     chatToEnd();
     requestAnimationFrame(chatToEnd);
   }
+  const older = $("chat-older");
+  if (older) older.hidden = !(chatPage && chatPage.page && chatPage.page.next_cursor);
 }
 
 async function sendChat() {
@@ -1584,6 +1795,13 @@ async function sendChat() {
   if (!text) return;
   const payload = {text};
   if (replyClarificationId) payload.clarification_id = replyClarificationId;
+  else if (selectedChat &&
+           (selectedChat.source_class === "lieutenant" ||
+            selectedChat.source_class === "project") &&
+           selectedChat.source) {
+    payload.thread_id = selectedChat.thread_id;
+    payload.source = selectedChat.source;
+  }
   const res = await fetch("/api/chat", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
@@ -1695,6 +1913,10 @@ window.addEventListener("offline", () => {
 window.addEventListener("pageshow", () => {
   if (pageVisible()) requestStateRefresh({force: true});
 });
+$("chat-conversation").addEventListener("change", (event) => {
+  chooseChatConversation(event.target.value);
+});
+$("chat-older").addEventListener("click", loadOlderChat);
 window.__swarmDashboard = {
   refresh: (reason = "manual") => {
     if (reason === "mutation") refreshMetrics.mutationRefreshes += 1;
@@ -1703,6 +1925,7 @@ window.__swarmDashboard = {
   poll: pollState,
   metrics: refreshMetrics,
   get state() { return lastState; },
+  get chatPage() { return chatPage; },
   get etag() { return stateEtag; },
   get inFlight() { return Boolean(refreshInFlight); },
   setEtagForTest(value) { stateEtag = value || ""; }

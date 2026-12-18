@@ -1189,6 +1189,7 @@
 (def chat-proposal-id-re #"proposal-[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
 (def chat-request-id-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,150}")
 (def chat-source-re #"[A-Za-z0-9][A-Za-z0-9._~:-]{0,127}")
+(def project-chat-source-re #"app\.project-chat:[0-9a-f]{32}")
 (def clarification-id-re #"clar-[A-Za-z0-9][A-Za-z0-9._~:-]{0,139}")
 (def clarification-max-chars 16384)
 (def chat-token-re
@@ -1505,6 +1506,148 @@
                        (concat (chat-files (chat-pending-dir root))
                                (chat-files (chat-done-dir root)))))))
 
+(defn sha256-hex [value]
+  (let [digest (java.security.MessageDigest/getInstance "SHA-256")]
+    (apply str
+           (map #(format "%02x" %)
+                (.digest digest (.getBytes (str value) "UTF-8"))))))
+
+(def chat-source-classes
+  #{"lieutenant" "project" "clarification" "proposal" "report" "direct"})
+
+(defn chat-order [turn]
+  [(str (:created_at turn)) (str (:id turn))])
+
+(defn project-chat-source? [source]
+  (boolean (and (string? source)
+                (re-matches project-chat-source-re source))))
+
+(defn chat-record-source-class [turn]
+  (cond
+    (or (= "clarification" (:kind turn))
+        (some? (:clarification_id turn)))
+    "clarification"
+
+    (some? (:proposal_id turn))
+    "proposal"
+
+    (and (= "app.lieutenant-chat" (:source turn))
+         (some? (:thread_id turn)))
+    "lieutenant"
+
+    (and (project-chat-source? (:source turn))
+         (some? (:thread_id turn)))
+    "project"
+
+    (some? (:thread_id turn))
+    "report"
+
+    :else
+    "direct"))
+
+(defn chat-record-valid-id? [turn]
+  (let [id (:id turn)]
+    (and (string? id)
+         (re-matches chat-request-id-re id))))
+
+(defn chat-record-conversation [turn]
+  (let [source-class (chat-record-source-class turn)
+        identity (case source-class
+                   "clarification" (or (:clarification_id turn) (:id turn))
+                   "proposal" (:proposal_id turn)
+                   "lieutenant" (:thread_id turn)
+                   "project" (:thread_id turn)
+                   "report" (:thread_id turn)
+                   "direct" "direct")]
+    (when (and (string? identity)
+               (re-matches chat-thread-id-re identity)
+               (contains? chat-source-classes source-class))
+      [source-class identity])))
+
+(defn chat-conversation-turn? [source-class identity turn]
+  (= [source-class identity] (chat-record-conversation turn)))
+
+(defn chat-turn-pending? [turn]
+  (or (= "pending" (:status turn))
+      (= "open" (:lifecycle turn))))
+
+(defn bounded-chat-status [turn]
+  (let [value (str (:status turn ""))]
+    (if (and (<= (count value) 32)
+             (re-matches #"[A-Za-z0-9._~:-]{1,32}" value))
+      value
+      "other")))
+
+(defn bounded-chat-instant [turn]
+  (->> [(:updated_at turn) (:created_at turn)]
+       (filter valid-instant-text?)
+       sort
+       last))
+
+(defn chat-turn-revision-value [turn]
+  [(:id turn)
+   (:status turn)
+   (:body turn)
+   (:response turn)
+   (:created_at turn)
+   (:updated_at turn)
+   (:thread_id turn)
+   (:source turn)
+   (:proposal_id turn)
+   (:event_source turn)
+   (:event_kind turn)
+   (:reply_policy turn)
+   (:task_id turn)
+   (:task_name turn)
+   (:actions turn)
+   (:kind turn)
+   (:clarification_id turn)
+   (:reference_id turn)
+   (:lifecycle turn)
+   (:attention turn)
+   (:answered_at turn)
+   (:answered_by turn)
+   (:withdrawn_at turn)
+   (:seen_at turn)])
+
+(defn chat-conversation-summary [source-class identity turns]
+  (let [ordered (sort-by chat-order turns)
+        latest (last ordered)
+        pending-count (count (filter chat-turn-pending? ordered))
+        sources (->> ordered (keep :source) set sort)
+        source (when (= 1 (count sources)) (first sources))]
+    (cond-> {:thread_id identity
+             :source_class source-class
+             :turn_count (count ordered)
+             :pending_count pending-count
+             :pending (pos? pending-count)
+             :latest_status (when latest (bounded-chat-status latest))
+             :latest_at (when latest (bounded-chat-instant latest))
+             :revision (sha256-hex
+                        (pr-str (mapv chat-turn-revision-value ordered)))
+             :latest (when latest
+                       (select-keys latest
+                                    [:id :status :created_at :updated_at]))}
+      source (assoc :source source))))
+
+(defn chat-conversation-metadata
+  ([turns]
+   (chat-conversation-metadata turns nil))
+  ([turns source-class]
+   (->> turns
+        (keep (fn [turn]
+                (when-let [identity (and (chat-record-valid-id? turn)
+                                         (chat-record-conversation turn))]
+                  [identity turn])))
+        (group-by first)
+        (map (fn [[[source-class identity] grouped]]
+               (chat-conversation-summary source-class identity
+                                          (map second grouped))))
+        (filter #(or (nil? source-class)
+                     (= source-class (:source_class %))))
+        (sort-by (juxt :source_class :thread_id))
+        vec)))
+
 (defn chat-id []
   (str "req-" (str/replace (str (java.time.Instant/now)) #"[^0-9A-Za-z]" "")))
 
@@ -1782,7 +1925,7 @@
      :resolved_approvals (resolved-approvals root)
      :work_in_flight (work-in-flight root)
      :stage_jobs (project-stage-jobs root)
-     :chat chat
+     :chat_conversations (chat-conversation-metadata chat)
      :clarification_attention (clarification-attention chat)
      :clarifications []}))
 
@@ -1955,7 +2098,7 @@
                                           (catch Exception _ [])))
                                       open))
      :clarifications []
-     :chat (list-chat root)
+     :chat_conversations (chat-conversation-metadata (list-chat root))
      :lieutenant_status (pane-status-lines-for root "lieutenant")
      :lieutenant_activity (lieutenant-activity-snapshot root)
      :lanes []
@@ -2356,6 +2499,7 @@
 
 (def chat-page-default-limit 40)
 (def chat-page-max-limit 100)
+(def chat-page-pending-limit 100)
 (def chat-page-source "app.lieutenant-chat")
 
 (defn chat-page-error! [message]
@@ -2384,12 +2528,15 @@
 (defn chat-page-parameters [uri]
   (let [params (query-parameters uri)
         pagination-keys (filter #(str/starts-with? % "chat_") (keys params))
-        supported #{"chat_thread_id" "chat_limit" "chat_cursor"}
+        supported #{"chat_thread_id" "chat_limit" "chat_cursor" "chat_class"}
         unsupported (remove supported pagination-keys)]
     (when (seq unsupported)
       (chat-page-error! "Unsupported chat pagination parameter."))
     (when (seq pagination-keys)
       (let [thread-id (some-> (get params "chat_thread_id") str/trim not-empty)
+            class-text (when (contains? params "chat_class")
+                         (some-> (get params "chat_class") str/trim))
+            source-class (or class-text "lieutenant")
             limit-text (get params "chat_limit")
             limit (if (str/blank? limit-text)
                     chat-page-default-limit
@@ -2399,61 +2546,94 @@
             cursor (some-> (get params "chat_cursor") str/trim not-empty)]
         (when-not (and thread-id (re-matches chat-thread-id-re thread-id))
           (chat-page-error! "Chat conversation id is invalid."))
+        (when-not (contains? chat-source-classes source-class)
+          (chat-page-error! "Chat conversation class is invalid."))
         (when-not (<= 1 limit chat-page-max-limit)
           (chat-page-error! "Chat page limit must be between 1 and 100."))
-        {:thread_id thread-id :limit limit :cursor cursor}))))
+        {:thread_id thread-id
+         :source_class source-class
+         :limit limit
+         :cursor cursor}))))
 
-(defn sha256-hex [value]
-  (let [digest (java.security.MessageDigest/getInstance "SHA-256")]
-    (apply str
-           (map #(format "%02x" %)
-                (.digest digest (.getBytes (str value) "UTF-8"))))))
+(defn chat-cursor-payload [source-class thread-id turn]
+  (if (= "lieutenant" source-class)
+    {:version 1
+     :thread_id thread-id
+     :created_at (:created_at turn)
+     :id (:id turn)}
+    {:version 2
+     :source_class source-class
+     :thread_id thread-id
+     :created_at (:created_at turn)
+     :id (:id turn)}))
 
-(defn chat-cursor-payload [thread-id turn]
-  {:version 1
-   :thread_id thread-id
-   :created_at (:created_at turn)
-   :id (:id turn)})
-
-(defn encode-chat-cursor [thread-id turn]
-  (let [payload (chat-cursor-payload thread-id turn)
+(defn encode-chat-cursor
+  ([thread-id turn]
+   (encode-chat-cursor "lieutenant" thread-id turn))
+  ([source-class thread-id turn]
+   (let [payload (chat-cursor-payload source-class thread-id turn)
         checked (assoc payload :checksum (sha256-hex (pr-str payload)))]
-    (-> (java.util.Base64/getUrlEncoder)
-        (.withoutPadding)
-        (.encodeToString (.getBytes (pr-str checked) "UTF-8")))))
+     (-> (java.util.Base64/getUrlEncoder)
+         (.withoutPadding)
+         (.encodeToString (.getBytes (pr-str checked) "UTF-8"))))))
 
-(defn decode-chat-cursor [thread-id value]
-  (try
-    (let [decoded (String. (.decode (java.util.Base64/getUrlDecoder)
-                                    (str value))
-                           "UTF-8")
-          cursor (edn/read-string decoded)
-          payload (dissoc cursor :checksum)]
-      (when-not (and (map? cursor)
-                     (= #{:version :thread_id :created_at :id :checksum}
-                        (set (keys cursor)))
-                     (= 1 (:version cursor))
-                     (= thread-id (:thread_id cursor))
-                     (= (:checksum cursor)
-                        (sha256-hex (pr-str payload)))
-                     (string? (:created_at cursor))
-                     (not (str/blank? (:created_at cursor)))
-                     (string? (:id cursor))
-                     (re-matches chat-request-id-re (:id cursor)))
-        (chat-page-error! "Chat page cursor is invalid."))
-      {:created_at (:created_at cursor) :id (:id cursor)})
-    (catch clojure.lang.ExceptionInfo e
-      (throw e))
-    (catch Exception _
-      (chat-page-error! "Chat page cursor is malformed."))))
+(defn valid-chat-cursor?
+  [cursor expected-keys source-class thread-id]
+  (let [payload (dissoc cursor :checksum)]
+    (and (map? cursor)
+         (= expected-keys (set (keys cursor)))
+         (= (:version cursor) (if (= "lieutenant" source-class) 1 2))
+         (or (= "lieutenant" source-class)
+             (= source-class (:source_class cursor)))
+         (= thread-id (:thread_id cursor))
+         (= (:checksum cursor) (sha256-hex (pr-str payload)))
+         (string? (:created_at cursor))
+         (not (str/blank? (:created_at cursor)))
+         (string? (:id cursor))
+         (re-matches chat-request-id-re (:id cursor)))))
+
+(defn decode-chat-cursor
+  ([thread-id value]
+   (decode-chat-cursor "lieutenant" thread-id value))
+  ([source-class thread-id value]
+   (try
+     (let [decoded (String. (.decode (java.util.Base64/getUrlDecoder)
+                                     (str value))
+                            "UTF-8")
+           cursor (edn/read-string decoded)
+           expected-keys (if (= "lieutenant" source-class)
+                           #{:version :thread_id :created_at :id :checksum}
+                           #{:version :source_class :thread_id :created_at :id
+                             :checksum})]
+       (when-not (valid-chat-cursor? cursor expected-keys
+                                     source-class thread-id)
+         (chat-page-error! "Chat page cursor is invalid."))
+       {:created_at (:created_at cursor) :id (:id cursor)})
+     (catch clojure.lang.ExceptionInfo e
+       (throw e))
+     (catch Exception _
+       (chat-page-error! "Chat page cursor is malformed.")))))
 
 (defn general-chat-turn? [turn]
   (and (= chat-page-source (:source turn))
        (nil? (:proposal_id turn))
        (some? (:thread_id turn))))
 
-(defn chat-order [turn]
-  [(str (:created_at turn)) (str (:id turn))])
+(defn ordered-conversation-chat [root source-class thread-id]
+  (let [turns (filter #(chat-conversation-turn?
+                        source-class thread-id %)
+                      (list-chat root))
+        invalid (some #(when (or (str/blank? (str (:id %)))
+                                 (str/blank? (str (:created_at %))))
+                         %)
+                        turns)]
+    (when invalid
+      (throw (ex-info
+              (if (= "lieutenant" source-class)
+                "Chat history contains a malformed general turn."
+                "Chat history contains a malformed conversation turn.")
+              {:http-status 502})))
+    (sort-by chat-order turns)))
 
 (defn ordered-general-chat [root]
   (let [turns (filter general-chat-turn? (list-chat root))
@@ -2466,32 +2646,18 @@
                       {:http-status 502})))
     (sort-by chat-order turns)))
 
-(defn chat-conversation-summary [thread-id turns]
-  (let [ordered (sort-by chat-order turns)
-        latest (last ordered)]
-    {:thread_id thread-id
-     :turn_count (count ordered)
-     :pending_count (count (filter #(= "pending" (:status %)) ordered))
-     :latest (when latest
-               (select-keys latest [:id :status :created_at :updated_at]))}))
-
-(defn chat-conversation-summaries [turns]
-  (->> (group-by :thread_id turns)
-       (map (fn [[thread-id thread-turns]]
-              (chat-conversation-summary thread-id thread-turns)))
-       (sort-by :thread_id)
-       vec))
-
 (defn paged-chat-state
   ([root pagination]
    (paged-chat-state root pagination (api-state root)))
   ([root pagination base]
    (let [thread-id (:thread_id pagination)
+         source-class (:source_class pagination)
          limit (:limit pagination)
          boundary (when-let [cursor (:cursor pagination)]
-                    (decode-chat-cursor thread-id cursor))
-         all-general (vec (ordered-general-chat root))
-         thread-turns (filter #(= thread-id (:thread_id %)) all-general)
+                    (decode-chat-cursor source-class thread-id cursor))
+         all-chat (list-chat root)
+         thread-turns (vec (ordered-conversation-chat
+                            root source-class thread-id))
          eligible (if boundary
                     (filter #(neg? (compare (chat-order %)
                                             (chat-order boundary)))
@@ -2500,21 +2666,27 @@
          page (vec (take-last limit eligible))
          has-more (> (count eligible) limit)
          next-cursor (when has-more
-                       (encode-chat-cursor thread-id (first page)))
+                       (encode-chat-cursor source-class thread-id
+                                           (first page)))
          page-ids (set (map :id page))
-         pending (->> thread-turns
-                      (filter #(= "pending" (:status %)))
-                      (remove #(contains? page-ids (:id %)))
-                      (sort-by chat-order)
-                      vec)
-         summary (chat-conversation-summary thread-id thread-turns)]
+         pending-all (->> thread-turns
+                          (filter chat-turn-pending?)
+                          (remove #(contains? page-ids (:id %)))
+                          (sort-by chat-order))
+         pending-has-more (> (count pending-all) chat-page-pending-limit)
+         pending (vec (take-last chat-page-pending-limit pending-all))
+         peers (chat-conversation-metadata all-chat source-class)
+         summary (chat-conversation-summary source-class thread-id
+                                            thread-turns)]
      (assoc base
             :chat page
-            :chat_conversations (chat-conversation-summaries all-general)
+            :chat_conversations peers
             :chat_page {:thread_id thread-id
+                        :source_class source-class
                         :limit limit
                         :has_more has-more
                         :next_cursor next-cursor
+                        :pending_has_more pending-has-more
                         :conversation summary
                         :pending_turns pending}))))
 

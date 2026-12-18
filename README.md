@@ -930,14 +930,14 @@ tmux, and it makes no claim that dashboard state has been generated recently.
 Reachability probes use this endpoint.
 
 `GET /api/state` remains the full authoritative Family snapshot, including all
-projects, tasks, approvals, clarifications, conversations, activity and
-completion statistics. A snapshot reads each project's board directly once,
-builds one task view and one work view per project, reads each chat, approval
-store once, and reuses those values through active-card,
-idle, status and work-queue fields. Independent project slices run with a bound
-of four workers, chat records with a bound of eight, and response order is
-preserved. A failed required project scan fails the whole request rather than
-returning a partial Family snapshot.
+projects, tasks, approvals, clarifications, bounded conversation metadata,
+activity and completion statistics. It does not contain message bodies or full
+chat turns. A snapshot reads each project's board directly once, builds one task
+view and one work view per project, reads each chat and approval store once, and
+reuses those values through active-card, idle, status and work-queue fields.
+Independent project slices run with a bound of four workers, chat records with
+a bound of eight, and response order is preserved. A failed required project
+scan fails the whole request rather than returning a partial Family snapshot.
 
 Project agents can create a typed project-chat clarification with
 `pack_dashboard_request.sh clarify-chat clar-<stable-id> <question-file>`.
@@ -953,12 +953,13 @@ it unresolved. Historical legacy clarification files are ignored. The
 `automation-v1` projection retains an empty bounded `clarifications.legacy`
 compatibility section while typed chat records remain the only authority.
 
-The repeatable Saibill-scale fixture has 13 projects, 420 tasks, 450 chat
-records and a state body around 934 KB. The regression budget is health p95
-under 200 ms and state p95 around one second or better on this machine. State
-generation latency must not decide Family reachability: a slow snapshot can
-leave the previous good state in place while health remains independently
-available.
+The repeatable Saibill-scale fixture has 13 projects, 420 tasks and 450 chat
+records. With bounded conversation metadata its no-query Family state is about
+241 KB and measured p95 generation time was 60 ms on 2026-12-19. The regression
+budget remains health p95 under 200 ms and state p95 around one second or
+better. State generation latency must not decide Family reachability: a slow
+snapshot can leave the previous good state in place while health remains
+independently available.
 
 ### Dashboard state reuse and automation projection
 
@@ -1226,23 +1227,47 @@ closed as an explicit error. Ordering is by `created-at` then proposal id; tree
 shape remains the host's concern. The existing `list` command and its
 actionable-only semantics are unchanged.
 
-General Lieutenant history can be read as a bounded cursor page:
+Ordinary project and Family `/api/state` responses replace the unbounded `chat`
+array with `chat_conversations`. Each entry has a normalized conversation
+identity in `thread_id`, `source_class`, an optional bounded `source`,
+`turn_count`, `pending_count`, `pending`, `latest_status`, `latest_at`, an
+opaque SHA-256 `revision`, and a bounded `latest` object. `clarification_attention`
+remains in ordinary state. No entry contains a message body or response.
+
+Conversation history is read explicitly as a bounded cursor page:
 
 ```text
-GET /api/state?chat_thread_id=<conversation>&chat_limit=40&chat_cursor=<opaque>
+GET /api/state?chat_thread_id=<conversation>&chat_class=<class>&chat_limit=40&chat_cursor=<opaque>
 ```
 
 `chat_limit` is optional, defaults to 40 and is bounded to 1-100. The first
 request has no cursor and returns the newest page in chronological order.
 `chat_page.next_cursor` is opaque and stable against newer insertions; sending
 it back returns the preceding turns. `has_more` is explicit, so old records are
-never skipped by age. The response also carries compact
-`chat_conversations` summaries, the requested conversation's latest state and
-any pending turns outside the current page. Paging covers only general records
-with source `app.lieutenant-chat`; report threads, proposal discussions and
-other chat remain available through their existing paths and the legacy
-no-pagination `/api/state` response. Malformed, unsupported, tampered or foreign
-pagination values return bounded HTTP errors.
+never skipped by age. The response carries the compatibility `chat` page,
+`chat_conversations` summaries for that class, the requested conversation's
+latest state, and up to 100 pending turns outside the page with
+`pending_has_more` when more exist.
+
+`chat_class` defaults to `lieutenant` for compatibility and accepts:
+
+- `lieutenant` for `app.lieutenant-chat` turns with a thread id;
+- `project` for Host-owned `app.project-chat:<32 hex>` project conversations;
+- `clarification` for typed clarification question and reply turns;
+- `proposal` for proposal discussions;
+- `report` for other sourced threads; and
+- `direct` for legacy unthreaded dashboard requests.
+
+The default Lieutenant contract keeps its version-1 cursor payload. Other
+classes use a version-2 cursor bound to both `chat_class` and `thread_id`, so a
+cursor cannot cross conversations or classes. Malformed, repeated, unsupported,
+tampered or foreign query values return bounded HTTP errors.
+
+This compact contract requires the Host follow-up: do not compose this layer
+over a Host that still requires full `chat` rows in ordinary state. The Host
+must first accept both compact and legacy snapshots, read conversation metadata
+for discovery and change detection, and use query-scoped page reads before the
+layer rollout.
 
 Getting the kit into a forge is the bridge's own step, `install-kit` and
 `install-rules` on the adapter. Its paths default to a bridge that lives *inside

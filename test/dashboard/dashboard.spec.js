@@ -422,6 +422,77 @@ test.describe("pack dashboard", () => {
     }
   });
 
+  test("chat renders bounded conversation pages and loads older turns on demand", async ({ page }) => {
+    const local = await startDashboard();
+    const threadId = "conversation-browser-bounded";
+    const stateUrls = [];
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/state") stateUrls.push(url);
+    });
+    try {
+      for (let i = 0; i < 70; i++) {
+        writeFile(
+          path.join(local.root, `.swarmforge/dashboard/requests/done/req-browser-${String(i).padStart(2, "0")}.request`),
+          `id: req-browser-${String(i).padStart(2, "0")}\n` +
+            "status: done\n" +
+            `thread_id: ${threadId}\n` +
+            "source: app.lieutenant-chat\n" +
+            "response: browser response\n" +
+            `created_at: 2026-01-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z\n\n` +
+            `browser history ${i}\n`
+        );
+      }
+      await page.goto(local.url);
+      const history = page.locator("#chat-history");
+      await expect(history.locator("[data-chat-id]")).toHaveCount(40);
+      await expect(history).toContainText("browser history 69");
+      await expect(history).not.toContainText("browser history 0");
+      await expect(page.locator("#chat-conversation option:checked")).toContainText("Lieutenant");
+      await expect(page.locator("#chat-older")).toBeVisible();
+
+      const ordinary = stateUrls.filter((url) => url.search === "");
+      const conversations = stateUrls.filter((url) =>
+        url.searchParams.has("chat_thread_id")
+      );
+      expect(ordinary.length).toBeGreaterThan(0);
+      expect(conversations.length).toBeGreaterThan(0);
+      expect(conversations[0].searchParams.get("chat_thread_id")).toBe(threadId);
+      expect(conversations[0].searchParams.get("chat_class")).toBe("lieutenant");
+      const ordinaryState = await page.evaluate(() =>
+        window.__swarmDashboard.state
+      );
+      expect(ordinaryState.chat).toBeUndefined();
+      expect(ordinaryState.chat_conversations[0].turn_count).toBe(70);
+      expect(JSON.stringify(ordinaryState)).not.toContain("browser history 0");
+
+      await page.locator("#chat-older").click();
+      await expect(history.locator("[data-chat-id]")).toHaveCount(70);
+      await expect(history).toContainText("browser history 0");
+
+      writeFile(
+        path.join(local.root, ".swarmforge/dashboard/requests/pending/req-browser-new.request"),
+        `id: req-browser-new\n` +
+          "status: pending\n" +
+          `thread_id: ${threadId}\n` +
+          "source: app.lieutenant-chat\n" +
+          "created_at: 2026-01-02T00:00:00Z\n\n" +
+          "newest pending browser message\n"
+      );
+      writeFile(
+        path.join(local.root, ".swarmforge/sessions/lieutenant/pane.txt"),
+        "I'm listing the open projects.\n"
+      );
+      await page.waitForTimeout(900);
+      await page.evaluate(() => window.__swarmDashboard.poll());
+      const newest = history.locator('[data-chat-id="req-browser-new"]');
+      await expect(newest).toContainText("newest pending browser message");
+      await expect(newest.locator(".bubble-status")).toBeVisible();
+    } finally {
+      await stopDashboard(local);
+    }
+  });
+
   test("chat stays put unless already at the bottom", async ({ page }) => {
     const local = await startDashboard();
     try {

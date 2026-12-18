@@ -332,6 +332,44 @@
    (:out (pack-web root true "--test-state-query" (str root) query))
    true))
 
+(defn bounded-chat [root]
+  (let [state (web-state root)
+        encode #(java.net.URLEncoder/encode (str %) "UTF-8")]
+    (vec
+     (mapcat
+      (fn [{:keys [thread_id source_class]}]
+        (loop [cursor nil
+               turns []]
+          (let [query (str "chat_thread_id=" (encode thread_id)
+                           "&chat_class=" (encode source_class)
+                           "&chat_limit=100"
+                           (when cursor
+                             (str "&chat_cursor=" (encode cursor))))
+                page (paged-web-state root query)
+                next-cursor (get-in page [:chat_page :next_cursor])]
+            (if next-cursor
+              (recur next-cursor (into turns (:chat page)))
+              (into turns (:chat page))))))
+      (:chat_conversations state)))))
+
+(defn direct-conversation-turns [root source-class thread-id]
+  (let [encode #(java.net.URLEncoder/encode (str %) "UTF-8")]
+    (loop [cursor nil
+           turns []]
+      (let [uri (str "/api/state?chat_thread_id=" (encode thread-id)
+                     "&chat_class=" (encode source-class)
+                     "&chat_limit=100"
+                     (when cursor
+                       (str "&chat_cursor=" (encode cursor))))
+            response (direct-response root "GET" uri nil)
+            payload (json/parse-string (:body response) true)
+            next-cursor (get-in payload [:chat_page :next_cursor])]
+        (is (= 200 (:status response)))
+        (is (= source-class (get-in payload [:chat_page :source_class])))
+        (if next-cursor
+          (recur next-cursor (into turns (:chat payload)))
+          (into turns (:chat payload)))))))
+
 (defn chat-timestamp [n]
   (.format java.time.format.DateTimeFormatter/ISO_INSTANT
            (.plusSeconds (java.time.Instant/parse "2026-11-10T00:00:00Z")
@@ -758,8 +796,9 @@
 
 (deftest dashboard-state-meets-saibill-scale-budget
   ;; Given 13 projects, 420 tasks and 450 chat records
-  ;; When health and full state are measured repeatedly
-  ;; Then health stays probe-safe and full state stays near the one-second budget
+  ;; When health and bounded state are measured repeatedly
+  ;; Then health stays probe-safe, state stays near budget, and no chat bodies
+  ;; enter the response
   (let [forge (doto (tmp-dir) seed-dashboard-scale-fixture!)
         result (pack-web forge true "--test-dashboard-benchmark" (str forge) "7")
         body (json/parse-string (:out result) true)
@@ -771,14 +810,17 @@
     (is (< (:state_p95_ms body) 1000)
         (str "state latencies: " (:state_ms body)))
     (is (every? pos? (:state_bytes body)))
-    (is (<= 900000 (apply min (:state_bytes body))))
+    (is (< (apply max (:state_bytes body)) 1000000))
     (is (= 13 (get-in body [:metrics :task-view-builds])))
     (is (= 13 (get-in body [:metrics :board-task-reads])))
     (is (= 450 (get-in body [:metrics :chat-file-reads])))
     (is (zero? (long (or (get-in body [:metrics :board-subprocesses]) 0))))
     (is (= 13 (count projects)))
     (is (= 420 (reduce + (map (comp count :tasks) projects))))
-    (is (= 450 (count (:chat state))))
+    (is (not (contains? state :chat)))
+    (is (= 450 (count (:chat_conversations state))))
+    (is (not (str/includes? (json/generate-string state)
+                            "Scale fixture chat record")))
     (is (= (mapv #(format "project-%02d" %) (range 13))
            (mapv :name projects)))))
 
@@ -1247,7 +1289,7 @@
           (is (= "Short typed question?"
                  (str/trimr
                   (:body (get (into {} (map (juxt :id identity)
-                                           (:chat (web-state root))))
+                                           (bounded-chat root)))
                               "clar-typed-short")))))))
       (finally
         (web/reset-dashboard-cache!)))))
@@ -1741,7 +1783,10 @@
           (is (= (+ hits-before 20) (:hits repeated-metrics)))
           (is (every? #(= (:body response) (:body %)) repeated))
           (is (= 13 (count (:projects full))))
-          (is (= 450 (count (:chat full))))
+          (is (not (contains? full :chat)))
+          (is (= 450 (count (:chat_conversations full))))
+          (is (not (str/includes? (:body (direct-response forge "GET" "/api/state" nil))
+                                  "Scale fixture chat record")))
           (is (not (contains? full :projection)))))
       (finally
         (web/reset-dashboard-cache!)))))
@@ -2286,7 +2331,7 @@
           request-file (fs/path root ".swarmforge/dashboard/requests/pending"
                                 "req-report-0123456789abcdef0123456789abcdef.request")
           stored (slurp (str request-file))
-          chat (into {} (map (juxt :id identity) (:chat (web-state root))))
+          chat (into {} (map (juxt :id identity) (bounded-chat root)))
           second-result (post!)
           second-response (json/parse-string (:out second-result) true)
           second-argv (read-argv argv-file)]
@@ -2897,7 +2942,7 @@
           id (first (str/split (str/trim (:out listed)) #"\t"))]
       (is (str/starts-with? id "req-"))
       (run {:dir root} (script "pack_dashboard_request.sh") "answer" id (str answer))
-      (let [chat (:chat (web-state root))
+      (let [chat (bounded-chat root)
             row (first chat)
             stored (slurp (str (first (fs/list-dir
                                        (fs/path root ".swarmforge/dashboard/requests/done")))))]
@@ -2936,7 +2981,7 @@
     (let [first-answer (run {:dir root} (script "pack_dashboard_request.sh")
                             "answer" id (str answer))
           stored (slurp (str done-file))
-          row (get (into {} (map (juxt :id identity) (:chat (web-state root)))) id)
+          row (get (into {} (map (juxt :id identity) (bounded-chat root))) id)
           stored-after-first stored
           second-answer (run {:dir root} (script "pack_dashboard_request.sh")
                              "answer" id (str answer))]
@@ -2987,7 +3032,7 @@
                         "answer" "req-unsafe-metadata" (str answer))
           stored (slurp (str (fs/path root ".swarmforge/dashboard/requests/done"
                                       "req-unsafe-metadata.request")))
-          row (get (into {} (map (juxt :id identity) (:chat (web-state root))))
+          row (get (into {} (map (juxt :id identity) (bounded-chat root)))
                    "req-unsafe-metadata")]
       (is (zero? (:exit answered)))
       (is (not (str/includes? stored "thread_id:")))
@@ -3021,7 +3066,7 @@
                                "pending" (str promoted-id ".request"))
           app (slurp (str app-file))
           routed (slurp (str routed-file))
-          rows (into {} (map (juxt :id identity) (:chat (web-state root))))]
+          rows (into {} (map (juxt :id identity) (bounded-chat root)))]
       (is (str/includes? app "event_source: operator\n"))
       (is (str/includes? app "event_kind: operator-request\n"))
       (is (str/includes? app "reply_policy: required\n"))
@@ -3048,7 +3093,7 @@
     (let [first-result (clarify-project! root id body)
           second (clarify-project! root id body)
           state (web-state root)
-          item (first (:chat state))
+          item (first (bounded-chat root))
           files (fs/list-dir
                  (fs/path root ".swarmforge/dashboard/requests/pending"))]
       (is (zero? (:exit first-result)))
@@ -3170,7 +3215,7 @@
                     :request_id reply-id
                     :clarification_id id}))
           state (web-state root)
-          by-id (into {} (map (juxt :id identity) (:chat state)))
+          by-id (into {} (map (juxt :id identity) (bounded-chat root)))
           clarification (get by-id id)
           reply (get by-id reply-id)
           stdin (slurp (str argv-file ".stdin"))
@@ -3187,11 +3232,11 @@
       (is (str/includes? stdin answer))
       (is (zero? (:exit second)))
       (is (= id (:reference_id
-                 (get (into {} (map (juxt :id identity) (:chat (web-state root))))
+                 (get (into {} (map (juxt :id identity) (bounded-chat root)))
                       "clar-second"))))
       (is (= "answered"
              (:lifecycle
-              (get (into {} (map (juxt :id identity) (:chat (web-state root))))
+              (get (into {} (map (juxt :id identity) (bounded-chat root)))
                    id)))))))
 
 (deftest forge-state-exposes-project-clarification-attention
@@ -3224,7 +3269,7 @@
     (let [created (pack-web root true "--test-create-chat-clarification"
                             (str root) "clar-test-primitive" (str question))
           state (web-state root)
-          item (get (into {} (map (juxt :id identity) (:chat state)))
+          item (get (into {} (map (juxt :id identity) (bounded-chat root)))
                     "clar-test-primitive")]
       (is (zero? (:exit created)))
       (is (= "clar-test-primitive"
@@ -3252,7 +3297,7 @@
       (is (not (zero? (:exit failed))))
       (is (= "open"
              (:lifecycle
-              (get (into {} (map (juxt :id identity) (:chat (web-state root))))
+              (get (into {} (map (juxt :id identity) (bounded-chat root)))
                    id))))
       (is (not (fs/exists?
                 (fs/path root ".swarmforge/dashboard/requests/pending"
@@ -3263,7 +3308,7 @@
                                   "--test-post-chat-json"
                                   (str root) request)
             state (web-state root)
-            by-id (into {} (map (juxt :id identity) (:chat state)))]
+            by-id (into {} (map (juxt :id identity) (bounded-chat root)))]
         (is (zero? (:exit retried)))
         (is (= "answered" (get-in by-id [id :lifecycle])))
         (is (= 0 (get-in state [:clarification_attention :unresolved])))))))
@@ -3282,7 +3327,7 @@
       (is (zero? (:exit created)))
       (let [first-state (web-state root)
             item (get (into {} (map (juxt :id identity)
-                                   (:chat first-state)))
+                                   (bounded-chat root)))
                       id)]
         (is (str/includes? (:body item) "[redacted-path]"))
         (is (str/includes? (:body item) "[redacted-token]"))
@@ -3293,7 +3338,7 @@
                              (str root) id)
               second-state (web-state root)
               seen-item (get (into {} (map (juxt :id identity)
-                                          (:chat second-state)))
+                                          (bounded-chat root)))
                              id)]
           (is (zero? (:exit seen)))
           (is (= "seen" (:attention seen-item)))
@@ -3308,7 +3353,7 @@
                                "withdraw-clarification" id)
                 restarted (web-state root)
                 withdrawn-item (get (into {} (map (juxt :id identity)
-                                                 (:chat restarted)))
+                                                 (bounded-chat root)))
                                     id)]
             (is (zero? (:exit withdrawn)))
             (is (= "withdrawn" (:lifecycle withdrawn-item)))
@@ -3388,7 +3433,7 @@
         (is (not (str/includes? (str (:err result) (:out result))
                                 (str root)))
             id)))
-    (let [by-id (into {} (map (juxt :id identity) (:chat (web-state root))))]
+    (let [by-id (into {} (map (juxt :id identity) (bounded-chat root)))]
       (is (= "answered" (get-in by-id ["clar-answered" :lifecycle])))
       (is (= "withdrawn" (get-in by-id ["clar-withdrawn" :lifecycle])))
       (is (not-any? #(str/starts-with? % "req-late-") (keys by-id))))))
@@ -3418,7 +3463,7 @@
                     (json/generate-string request))
       (run {:dir root} (script "pack_dashboard_request.sh")
            "answer" request_id (str answer)))
-    (let [chat (into {} (map (juxt :id identity) (:chat (web-state root))))
+    (let [chat (into {} (map (juxt :id identity) (bounded-chat root)))
           report (get chat "req-report-projection")
           proposal (get chat "req-proposal-projection")]
       (is (= "thread-fb9f3f9a9affc19f5c192e2d17352894" (:thread_id report)))
@@ -3499,7 +3544,7 @@
                             (str id ".request"))
               stored (slurp (str done))
               row (get (into {} (map (juxt :id identity)
-                                     (:chat (web-state forge))))
+                                     (bounded-chat forge)))
                        id)]
           (is (zero? (:exit answered)) (:err answered))
           (is (str/includes? stored "action: reply\n"))
@@ -3521,7 +3566,7 @@
                        command "answer" "req-approve-request-literal"
                        (str answer) "--without-quick-reply")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-approve-request-literal")]
       (is (zero? (:exit literal)) (:err literal))
       (is (not (contains? row :actions))))
@@ -3558,7 +3603,7 @@
       (let [answered (run {:dir forge}
                           command "answer" id (str answer))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      id)]
         (is (zero? (:exit answered)) (:err answered))
         (is (not (contains? row :actions))
@@ -3596,7 +3641,7 @@
                            (str first-id ".request"))
             stored (slurp (str done))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      first-id)]
         (is (zero? (:exit answered)) (:err answered))
         (is (str/includes? stored "action: reply\n"))
@@ -3617,7 +3662,7 @@
                        answer-command "answer" literal-id (str answer)
                        "--without-quick-reply")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    literal-id)]
       (is (zero? (:exit literal)) (:err literal))
       (is (not (fs/exists? literal-pending)))
@@ -3652,7 +3697,7 @@
                         command "answer" "req-tell-me" (str answer)
                         "--reply-with" "Done")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-tell-me")]
       (is (zero? (:exit answered)) (:err answered))
       (is (= "Done" (get-in row [:actions 0 :reply_text])))
@@ -3663,7 +3708,7 @@
                        command "answer" "req-tell-me-case" (str answer)
                        "--without-quick-reply")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-tell-me-case")]
       (is (zero? (:exit literal)) (:err literal))
       (is (not (contains? row :actions))))
@@ -3673,7 +3718,7 @@
     (let [ordinary (run {:dir forge}
                         command "answer" "req-tell-without-me" (str answer))
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-tell-without-me")]
       (is (zero? (:exit ordinary)) (:err ordinary))
       (is (not (contains? row :actions))))
@@ -3715,7 +3760,7 @@
                         command "answer" "req-confirm-when-case" (str answer)
                         "--reply-with" "ready")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-confirm-when-case")]
       (is (zero? (:exit answered)) (:err answered))
       (is (= "ready" (get-in row [:actions 0 :reply_text]))))
@@ -3724,7 +3769,7 @@
                        command "answer" "req-confirm-when-multiline" (str answer)
                        "--without-quick-reply")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-confirm-when-multiline")]
       (is (zero? (:exit literal)) (:err literal))
       (is (not (contains? row :actions))))
@@ -3739,7 +3784,7 @@
       (let [ordinary (run {:dir forge}
                           command "answer" request-id (str answer))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      request-id)]
         (is (zero? (:exit ordinary)) (:err ordinary))
         (is (not (contains? row :actions)))))
@@ -3780,7 +3825,7 @@
           done (slurp (str (fs/path forge ".swarmforge/dashboard/requests/done"
                                     "req-say-reply.request")))
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-say-reply")]
       (is (zero? (:exit answered)) (:err answered))
       (is (str/includes? done "action: reply\n"))
@@ -3792,7 +3837,7 @@
                        command "answer" "req-say-literal" (str answer)
                        "--without-quick-reply")
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    "req-say-literal")]
       (is (zero? (:exit literal)) (:err literal))
       (is (not (contains? row :actions))))
@@ -3806,7 +3851,7 @@
       (let [ordinary (run {:dir forge}
                           command "answer" id (str answer))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      id)]
         (is (zero? (:exit ordinary)) (:err ordinary))
         (is (not (contains? row :actions)))
@@ -3895,7 +3940,7 @@
             "created_at: 2026-11-15T14:00:00Z\n\n"
             "Mixed metadata.\n"))
       (let [row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      "req-mixed-record")]
         (is (not (contains? row :actions)))))))
 
@@ -3921,7 +3966,7 @@
                           "--reply-with" "ready")
           after (slurp (str done))
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    request-id)]
       (is (zero? (:exit completed)) (:err completed))
       (is (zero? (:exit backfilled)) (:err backfilled))
@@ -3981,7 +4026,7 @@
                           "--approve-route-card" proposal-id
                           "--without-quick-reply")
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      request-id)]
         (is (zero? (:exit answered)) (:err answered))
         (is (= {:type "approve-route-card"
@@ -4029,7 +4074,7 @@
                             command "answer" discussion-id (str answer)
                             "--without-route-card-action")
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      discussion-id)]
         (is (zero? (:exit discussion)) (:err discussion))
         (is (not (fs/exists? pending)))
@@ -4085,7 +4130,7 @@
                           command "answer" request-id (str answer)
                           "--without-route-card-action")
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      request-id)]
         (is (zero? (:exit answered)) (:err answered))
         (is (not (contains? row :actions)))))))
@@ -4122,7 +4167,7 @@
                           "--approve-route-card" first-id
                           "--without-quick-reply")
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      request-id)]
         (is (zero? (:exit answered)) (:err answered))
         (is (= first-id (get-in row [:actions 0 :proposal_id])))))))
@@ -4185,7 +4230,7 @@
                          "--without-route-card-action")
             stored (slurp (str done))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      request-id)]
         (is (zero? (:exit allowed)) (:err allowed))
         (is (not (str/includes? stored "action: approve-route-card")))
@@ -4225,7 +4270,7 @@
                  "answer" "req-selected-route-proposal" (str answer)
                  "--approve-route-card" first-id)
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      "req-selected-route-proposal")]
         (is (zero? (:exit answered)) (:err answered))
         (is (= first-id (get-in row [:actions 0 :proposal_id])))))))
@@ -4279,7 +4324,7 @@
                  (script "pack_dashboard_request.sh")
                  "answer" "req-ignore-route-tokens" (str answer))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      "req-ignore-route-tokens")]
         (is (zero? (:exit answered)) (:err answered))
         (is (= "done" (:status row)))
@@ -4357,7 +4402,7 @@
                             "--approve-route-card" proposal-id)
             after (slurp (str done))
             row (get (into {} (map (juxt :id identity)
-                                   (:chat (web-state forge))))
+                                   (bounded-chat forge)))
                      request-id)]
         (is (zero? (:exit completed)) (:err completed))
         (is (not (str/includes? before "action: approve-route-card")))
@@ -4409,7 +4454,7 @@
                         "answer" request-id (str answer)
                         "--approve-route-card" proposal-id)
           row (get (into {} (map (juxt :id identity)
-                                 (:chat (web-state forge))))
+                                 (bounded-chat forge)))
                    request-id)
           action (first (:actions row))
           proposal-file (fs/path forge ".swarmforge/route-proposals"
@@ -4430,7 +4475,7 @@
       (is (= action
              (first (:actions
                      (get (into {} (map (juxt :id identity)
-                                        (:chat (web-state forge))))
+                                        (bounded-chat forge)))
                           request-id)))))
       (let [proposal (edn/read-string (slurp (str proposal-file)))]
         (write-file proposal-file
@@ -4440,7 +4485,7 @@
       (let [consumed (first
                       (:actions
                        (get (into {} (map (juxt :id identity)
-                                          (:chat (web-state forge))))
+                                          (bounded-chat forge)))
                             request-id)))]
         (is (= "consumed" (:status consumed)))
         (is (false? (:available consumed))))
@@ -4529,7 +4574,7 @@
           "response: ordinary answer\n"
           "created_at: 2026-11-08T13:09:00Z\n\n"
           "Ordinary chat.\n"))
-    (let [chat (into {} (map (juxt :id identity) (:chat (web-state root))))
+    (let [chat (into {} (map (juxt :id identity) (bounded-chat root)))
           proposal (get chat "req-proposal")
           ordinary (get chat "req-ordinary")]
       (is (= "proposal-20261108T130900Z" (:proposal_id proposal)))
@@ -4571,7 +4616,7 @@
           (str "source: " (fs/path root "unsafe" "source") "\n")
           "created_at: 2026-11-08T14:23:00Z\n\n"
           "Malformed thread remains an ordinary turn.\n"))
-    (let [chat (into {} (map (juxt :id identity) (:chat (web-state root))))]
+    (let [chat (into {} (map (juxt :id identity) (bounded-chat root)))]
       (is (= 4 (count chat)))
       (is (= "thread-completed-report-42" (get-in chat ["req-thread-a" :thread_id])))
       (is (= "thread-completed-report-42" (get-in chat ["req-thread-b" :thread_id])))
@@ -4719,7 +4764,7 @@
              (set (keys summaries))))
       (is (not (contains? summaries "thread-report")))
       (is (not (contains? summaries "conversation-unrelated")))
-      (is (= 14 (count (:chat (web-state root)))))
+      (is (= 14 (count (bounded-chat root))))
       (is (not (contains? (web-state root) :chat_page))))))
 
 (deftest dashboard-chat-pagination-rejects-invalid-parameters-and-history
@@ -4755,6 +4800,16 @@
       (is (str/includes? (error! "chat_limit=2") "conversation id is invalid"))
       (is (str/includes? (error! "chat_thread_id=conversation-a&chat_before=x")
                          "Unsupported chat pagination parameter"))
+      (is (str/includes?
+           (error! "chat_thread_id=conversation-a&chat_source=app.project-chat:x")
+           "Unsupported chat pagination parameter"))
+      (is (str/includes?
+           (error! (str "chat_thread_id=conversation-a&chat_class=lieutenant"
+                        "&chat_class=project"))
+           "repeats a parameter"))
+      (is (str/includes?
+           (error! "chat_thread_id=conversation-a&chat_class=not-a-class")
+           "conversation class is invalid"))
       (is (str/includes? (error! "chat_thread_id=conversation-a&chat_cursor=not-base64")
                          "cursor is malformed"))
       (is (str/includes?
@@ -4791,12 +4846,145 @@
                                       "&chat_limit=40"))
           elapsed-ms (/ (- (System/nanoTime) started) 1000000.0)
           paged (json/parse-string (:out paged-result) true)
-          legacy (pack-web root true "--test-state" (str root))]
+          legacy-result (pack-web root true "--test-state" (str root))
+          legacy (json/parse-string (:out legacy-result) true)]
       (is (= 40 (count (:chat paged))))
       (is (true? (get-in paged [:chat_page :has_more])))
       (is (< (count (:out paged-result)) 100000))
-      (is (< (count (:out paged-result)) (count (:out legacy))))
+      (is (< (count (:out legacy-result)) 100000))
+      (is (not (contains? legacy :chat)))
+      (is (= 1000 (get-in legacy
+                          [:chat_conversations 0 :turn_count])))
       (is (< elapsed-ms 15000.0)))))
+
+(deftest ordinary-state-bounds-large-project-and-family-chat-history
+  ;; Given more than 2 MiB of committed project and Family chat history
+  ;; When project and Family ordinary state are read
+  ;; Then state contains bounded metadata rather than turns while every turn
+  ;; remains reachable through explicit pages
+  (let [forge (tmp-dir)
+        project (fs/path forge "projects" "large-project")
+        project-source "app.project-chat:0123456789abcdef0123456789abcdef"
+        project-thread "project-chat-11111111111111111111111111111111"
+        family-thread "conversation-family-large"
+        sentinel "SYNTHETIC_CHAT_BODY_MUST_STAY_OUT_OF_STATE"
+        body (str sentinel " " (apply str (repeat 1900 "x")))]
+    (fs/create-dirs project)
+    (setup-pack! (str project) ["specifier"])
+    (setup-pack! forge ["lieutenant"])
+    (write-file (fs/path forge ".swarmforge" "open-projects")
+                "large-project\n")
+    (letfn [(write-turns! [root source thread-id start end]
+              (doseq [n (range start end)]
+                (write-chat-turn!
+                 root
+                 {:id (format "req-large-%04d" n)
+                  :status (if (zero? n) "pending" "done")
+                  :created-at (chat-timestamp n)
+                  :thread-id thread-id
+                  :source source
+                  :body body})))]
+      (write-turns! (str project) project-source project-thread 0 120)
+      (write-turns! forge "app.lieutenant-chat" family-thread 0 120)
+      (clarify-project! (str project) "clar-large-state"
+                        "Must bounded state preserve clarification attention?")
+      (web/reset-dashboard-cache!)
+      (let [project-small (direct-response project "GET" "/api/state" nil)
+            family-small (direct-response forge "GET" "/api/state" nil)]
+        (is (= 200 (:status project-small)))
+        (is (= 200 (:status family-small)))
+
+        (write-turns! (str project) project-source project-thread 120 1200)
+        (write-turns! forge "app.lieutenant-chat" family-thread 120 1200)
+        (web/reset-dashboard-cache!)
+        (let [project-large (direct-response project "GET" "/api/state" nil)
+              family-large (direct-response forge "GET" "/api/state" nil)
+              project-state (json/parse-string (:body project-large) true)
+              family-state (json/parse-string (:body family-large) true)
+              project-meta (some #(when (= project-thread (:thread_id %)) %)
+                                 (:chat_conversations project-state))
+              family-meta (some #(when (= family-thread (:thread_id %)) %)
+                                (:chat_conversations family-state))
+              project-turns (direct-conversation-turns
+                             project "project" project-thread)
+              family-turns (direct-conversation-turns
+                            forge "lieutenant" family-thread)
+              project-cursor
+              (get-in (json/parse-string
+                       (:body
+                        (direct-response
+                         project "GET"
+                         (str "/api/state?chat_thread_id=" project-thread
+                              "&chat_class=project&chat_limit=100")
+                         nil))
+                       true)
+                      [:chat_page :next_cursor])
+              family-cursor
+              (get-in (json/parse-string
+                       (:body
+                        (direct-response
+                         forge "GET"
+                         (str "/api/state?chat_thread_id=" family-thread
+                              "&chat_limit=100")
+                         nil))
+                       true)
+                      [:chat_page :next_cursor])]
+          (doseq [response [project-large family-large]]
+            (let [size (count (.getBytes (:body response) "UTF-8"))]
+              (is (< size 524288))
+              (is (not (str/includes? (:body response) sentinel)))))
+          (is (< (Math/abs
+                  (- (count (.getBytes (:body project-large) "UTF-8"))
+                     (count (.getBytes (:body project-small) "UTF-8"))))
+                 4096))
+          (is (< (Math/abs
+                  (- (count (.getBytes (:body family-large) "UTF-8"))
+                     (count (.getBytes (:body family-small) "UTF-8"))))
+                 4096))
+          (is (not (contains? project-state :chat)))
+          (is (not (contains? family-state :chat)))
+          (is (= 2 (count (:chat_conversations project-state))))
+          (is (= 1 (count (:chat_conversations family-state))))
+          (is (= #{:thread_id :source_class :turn_count :pending_count :pending
+                   :latest_status :latest_at :revision :latest :source}
+                 (set (keys project-meta))))
+          (is (= "project" (:source_class project-meta)))
+          (is (= project-source (:source project-meta)))
+          (is (= 1200 (:turn_count project-meta)))
+          (is (= 1 (:pending_count project-meta)))
+          (is (true? (:pending project-meta)))
+          (is (= "done" (:latest_status project-meta)))
+          (is (re-matches #"[0-9a-f]{64}" (:revision project-meta)))
+          (is (= 1200 (count project-turns)))
+          (is (= 1200 (count (set (map :id project-turns)))))
+          (is (= 1 (count (filter #(= "pending" (:status %)) project-turns))))
+          (is (= 1200 (count family-turns)))
+          (is (= 1200 (count (set (map :id family-turns)))))
+          (is (= 1 (get-in project-state
+                           [:clarification_attention :unresolved])))
+          (is (= 1 (get-in family-state
+                           [:projects 0 :clarification_attention :unresolved])))
+          (is (= 1200 (:turn_count family-meta)))
+          (is (some? project-cursor))
+          (is (some? family-cursor))
+          (doseq [connection [[project
+                               (str "chat_thread_id=" project-thread
+                                    "&chat_class=lieutenant&chat_cursor="
+                                    project-cursor)]
+                              [project
+                               (str "chat_thread_id=other-conversation"
+                                    "&chat_class=project&chat_cursor="
+                                    project-cursor)]
+                              [project
+                               (str "chat_thread_id=" project-thread
+                                    "&chat_class=project&chat_cursor="
+                                    family-cursor)]]]
+            (let [response (direct-response
+                            (first connection) "GET"
+                            (str "/api/state?" (second connection)) nil)
+                  error (json/parse-string (:body response) true)]
+              (is (= 400 (:status response)))
+              (is (str/includes? (:error error) "cursor is invalid")))))))))
 
 
 
@@ -5615,7 +5803,8 @@
       (is (= 404 (:status answer-response)))
       (is (= "Not found" (:body answer-response)))
       (is (= [] (:clarifications state)))
-      (is (empty? (:chat state)))
+      (is (not (contains? state :chat)))
+      (is (empty? (:chat_conversations state)))
       (is (= "id: clar-legacy-kept\nstatus: pending\nrole: QA\n\nLegacy\n"
              (slurp (str pending))))
       (is (= "id: clar-legacy-done\nstatus: done\nrole: QA\n\nLegacy done\n"
