@@ -49,3 +49,60 @@ blocker.
 fabricated product-stage evidence; its pushed hook remains intact; its routed
 request is reconciled; and `key-addressed-object-store` becomes the active
 request.
+
+## Verification
+
+- `forgelet-swarmforge` was clean at `a19d67b90d5d5f15cfc903fa068d4e9b7dc169e6`,
+  whose Git tree is `794290f7df32c6a568bbf1b609141a7d89e40e77`; local and
+  `origin/forgelet` agreed before the operational work.
+- The published composer composed that exact source commit into the Innersource
+  Family root in place, with bridge installation skipped. The supported runtime
+  status reported `current` with no shared-file changes. The running
+  `object-store` agent process was not stopped, restarted, or closed.
+- The composed Family runtime contained the administrative policy validation,
+  promotion binding, canonical administrative completion, and
+  `adopt-administrative` command. The `object-store` managed runtime was then
+  refreshed through the supported forge refresh path and committed as
+  `cd599d43bd4d6e6befd63b5dc686c9f853e30f78`. That commit contains only
+  managed shared-runtime changes; source, `stages.edn`, and stage evidence were
+  not edited.
+- The operator answered adoption request
+  `req-admin-adopt-object-store-20261218` with exactly:
+  `approve proposal-20261218T212820766077Z with policy f5d65c45a6ad730bc3b077aa4e09c2403bd0bdf2344cc42b1e732a5a0d931c1b`.
+  The adoption command bound the existing active card
+  `publish-object-store-to-private-github`
+  (`20261218T212932873784Z-publish-object-store-to-private-github`) to that
+  approved proposal and policy.
+- The bound policy waived exactly the required stages `spec`, `code`, `clean`,
+  `architect`, `harden`, `clean-final`, `verify`, `docs`, and `deploy`, with
+  reason “Publish the already-reviewed object-store work and completion hook
+  without rerunning product stage gates” and the `card-complete` completion
+  hook.
+- Canonical administrative completion ran at clean commit
+  `5bb84aa422e3c1855374c7fe8e133b3a9de354a4`, tree
+  `ac40b0808d3a60c8b47648916cc7e8dd60d1cae7`. It recorded
+  `:completion-policy :kind :administrative-waiver` and no product-stage
+  records for the card.
+- The declared completion hook exited `0` with this output:
+  `card-complete: origin/master already points to
+  5bb84aa422e3c1855374c7fe8e133b3a9de354a4 for
+  publish-object-store-to-private-github; no push needed`.
+- `git ls-remote origin refs/heads/master` still returns exactly
+  `5bb84aa422e3c1855374c7fe8e133b3a9de354a4`; the hook commit was not rewritten
+  or recreated. The later managed-runtime sync commit `cd599d4` is its local
+  child and was not pushed.
+- The board now records `publish-object-store-to-private-github` as `done` and
+  has promoted `key-addressed-object-store`
+  (`20261218T212952396983Z-key-addressed-object-store`) as the sole active card.
+  Its routed request
+  `req-promote-20261218T212952396983Z-key-addressed-object-store` is present,
+  while the administrative card's request is in `done` with the canonical
+  completion response.
+- Prior completion history for `java-maven-setup` and the newly completed
+  administrative card remains recorded under `:completion-history`; the
+  administrative record contains its hook result, completion policy, approval
+  source, and routed-request result.
+
+## Operator acceptance
+
+None.
