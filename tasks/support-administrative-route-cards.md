@@ -76,6 +76,30 @@ Use disposable project and Family roots only. Regressions must prove:
 - the explicit operator adoption path handles one preserved pre-feature card
   and refuses every other card.
 
+Verification evidence:
+
+- The replacement official detached code stage
+  `stage-job-code-1797631740365-c6d63cc4` passed `bb test`: 608 Babashka tests
+  and 5,548 assertions, 20 Playwright tests, and the bounded-projection E2E.
+- The official clean stage passed `bb crap`: 39 helper namespaces instrumented,
+  24 coverage tests and 132 assertions, with `target/coverage/lcov.info`
+  recorded.
+- The official documentation stage passed `scripts/check-documentation.sh` with
+  3 documents, 5 sections and 0 executable examples.
+- Five disposable administrative-card integration tests passed with 146
+  assertions. They proved approved policy binding on promotion, administrative
+  completion through verification and completion hooks without product-stage
+  records, one successor promotion and routed request, preserved completion
+  history, and continued normal-card stage enforcement.
+- The same fixtures proved dirty work, a hook that changes the completion tree,
+  a failed hook, a mismatched active task id, an unapproved policy, a revoked
+  policy, a changed stage contract, an agent-supplied policy argument, and a
+  directly invented state policy all fail without completion or promotion.
+- The operator adoption fixture recovered one exact pre-feature active card
+  through an answered operator request containing the policy digest, preserved
+  the old completion under `:completion-history`, refused a different card and
+  free-form approval, and then completed the adopted administrative card.
+
 ## Operator acceptance
 
 - owner: operator | environment: released Innersource object-store project | checks: adopt and complete the preserved publish-object-store-to-private-github card without product stage records, verify its pushed hook commit remains intact, and verify key-addressed-object-store is promoted | status: pending
