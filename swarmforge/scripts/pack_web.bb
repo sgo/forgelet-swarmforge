@@ -2736,28 +2736,32 @@
       (catch Exception e
         (http-error (or (:http-status (ex-data e)) 400) (.getMessage e))))))
 
-(defn create-task! [root name text]
-  (when (str/blank? name)
-    (throw (ex-info "Missing task name" {:http-status 400})))
-  (let [single-agent? (single-agent-project? root)
-        task-id (new-task-id name)
-        created
-        (if single-agent?
-          (pack-board root "route"
-                      "--name" name
-                      "--task-id" task-id
-                      "--text" (or text ""))
-          (pack-board root "create"
-                      "--name" name
-                      "--lane" (master-role root)
-                      "--task-id" task-id
-                      "--text" (or text "")))]
-    (if single-agent?
-      created
-      (do
-        created
-        (queue-new-task-note! root task-id name (or text ""))
-        :handoff))))
+(defn create-task!
+  ([root name text]
+   (create-task! root name text (new-task-id name)))
+  ([root name text task-id]
+   (when (str/blank? name)
+     (throw (ex-info "Missing task name" {:http-status 400})))
+   (when (str/blank? task-id)
+     (throw (ex-info "Missing task id" {:http-status 400})))
+   (let [single-agent? (single-agent-project? root)
+         created
+         (if single-agent?
+           (pack-board root "route"
+                       "--name" name
+                       "--task-id" task-id
+                       "--text" (or text ""))
+           (pack-board root "create"
+                       "--name" name
+                       "--lane" (master-role root)
+                       "--task-id" task-id
+                       "--text" (or text "")))]
+     (if single-agent?
+       created
+       (do
+         created
+         (queue-new-task-note! root task-id name (or text ""))
+         :handoff)))))
 
 (defn post-tasks [root body]
   (let [{:keys [name text project]} (json/parse-string (or body "{}") true)

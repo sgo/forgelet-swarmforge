@@ -8,6 +8,7 @@
 (def usage-text
   (str "Usage:\n"
        "  run_hook.sh <event> [--task <name>] [--commit <sha>] [--from <role>] [--role <role>]\n"
+       "                 [--allow-active]\n"
        "\n"
        "Runs <project>/swarmforge/hooks/<event>.sh when the project provides one.\n"
        "The hook owns what the event means; the tooling only decides when it fires.\n"))
@@ -71,7 +72,7 @@
        (when-not (str/blank? commit) (str " " commit))
        " ---"))
 
-(defn run-hook! [root event task commit from role]
+(defn run-hook! [root event task commit from role allow-active?]
   (let [hook (fs/path root "swarmforge" "hooks" (str event ".sh"))
         env (merge
              (select-keys (System/getenv)
@@ -83,6 +84,7 @@
               "SWARMFORGE_COMMIT" (or commit "")
               "SWARMFORGE_FROM" (or from "")
               "SWARMFORGE_ROLE" (or role "")
+              "SWARMFORGE_ADMINISTRATIVE" (if allow-active? "1" "")
               "SWARMFORGE_HOOK" (str hook)})]
     (cond
       ;; A project that provides no hook for the event has nothing to run, and
@@ -116,19 +118,22 @@
         task (flag-value args "--task")
         commit (flag-value args "--commit")
         from (flag-value args "--from")
-        role (flag-value args "--role")]
+        role (flag-value args "--role")
+        allow-active? (boolean (some #{"--allow-active"} args))]
     (when (or (str/blank? event) (str/starts-with? event "--"))
       (usage))
     (when-let [root (project-root)]
       (when (master-worktree? root)
         (let [lane (lane-of root task)]
-          (if (and (not (str/blank? task)) (not= lane "done"))
+          (if (and (not allow-active?)
+                   (not (str/blank? task))
+                   (not= lane "done"))
             ;; The specifier also receives a card's earlier copies (back-one,
             ;; back-all merges). Only the board row's own "done" says the pack
             ;; finished the card, so the finishing step waits for that.
             (println (str "HOOK_DEFERRED " event " " task
                           " (card lane: " (or lane "no board row") ")"))
-            (run-hook! root event task commit from role))))))
+            (run-hook! root event task commit from role allow-active?))))))
   (System/exit 0))
 
 (when (= (str *file*) (System/getProperty "babashka.file"))

@@ -7,12 +7,20 @@
             [clojure.java.shell :as sh]
             [clojure.string :as str]))
 
+(load-file (str (fs/path (fs/parent *file*) "card_lifecycle.bb")))
+
 (def usage-text
   (str "Route a new board card, gated on an operator approval.\n"
        "\n"
        "Usage:\n"
        "  route_card.sh propose <project-root> <task-name> <note-file>\n"
        "                         [--depends-on <proposal-id>]\n"
+       "                         [--administrative-policy <edn-file>]\n"
+       "  route_card.sh adopt-administrative <proposal-id>\n"
+       "                         --project <project> --card <name>\n"
+       "                         --task-id <id> --policy <edn-file>\n"
+       "                         --approval <operator-request-id>\n"
+       "                         [--forge-root <root>]\n"
        "  route_card.sh invalidate <proposal-id> --reason <text>\n"
        "                           [--forge-root <root>]\n"
        "  route_card.sh migrate-presentations --forge-root <root>\n"
@@ -56,6 +64,10 @@
        "migrate-presentations repairs only the exact pre-presentation legacy\n"
        "proposal schema whose creation timestamp was also its presentation. It\n"
        "never approves, consumes or creates a card.\n"
+       "adopt-administrative is an operator-only recovery path for one active\n"
+       "card created before structured administrative policies existed. It\n"
+       "requires the card's already-approved route proposal and an answered\n"
+       "operator request naming both the proposal and the exact policy digest.\n"
        "\n"
        "A dependent proposal remains blocked while its prerequisite is pending,\n"
        "approved/in progress, or awaiting verified completed-card cleanup. Only the\n"
@@ -113,7 +125,8 @@
     (if-let [argument (first remaining)]
       (cond
         (contains? #{"--forge-root" "--project" "--approval"
-                     "--operator-said" "--reason"}
+                     "--operator-said" "--reason" "--administrative-policy"
+                     "--policy" "--card" "--task-id"}
                    argument)
         (recur (nnext remaining) positional)
 
@@ -1003,6 +1016,8 @@
         project (project-root (first args))
         name (second args)
         note-file (nth args 2 nil)
+        administrative-policy-file
+        (some-> (flag-value args "--administrative-policy") str not-empty)
         depends-on (some-> (flag-value args "--depends-on") str str/trim not-empty)
         _ (when depends-on
             (let [{:keys [status reason]}
@@ -1024,7 +1039,18 @@
       (exit! 1 "Missing card name"))
     (when-not (and note-file (fs/regular-file? note-file))
       (exit! 1 (str "Note file not found: " note-file)))
-    (let [note (str/trimr (slurp (str note-file)))
+    (let [administrative-policy
+          (when administrative-policy-file
+            (try
+              (card-lifecycle/load-policy-file project
+                                               administrative-policy-file)
+              (catch Exception error
+                (exit! 1 (or (ex-message error)
+                             "Administrative policy is invalid")))))
+          administrative-policy-digest
+          (when administrative-policy
+            (card-lifecycle/policy-digest administrative-policy))
+          note (str/trimr (slurp (str note-file)))
           lane (initial-lane project)
           ;; The proposal is only ever a record here. Typed project chat
           ;; clarifications belong to the pack's agents asking the operator to unblock a card;
@@ -1036,9 +1062,18 @@
           record {:id id :project (str project) :name name :note note
                   :lane lane :created-at presented-at
                   :presented-at presented-at
-                  :presentation "route-card proposal printed"}
+                  :presentation (if administrative-policy
+                                  (str "route-card proposal printed\n"
+                                       (card-lifecycle/policy-presentation
+                                        administrative-policy
+                                        administrative-policy-digest))
+                                  "route-card proposal printed")}
           record (cond-> record
-                   depends-on (assoc :depends-on depends-on))]
+                   depends-on (assoc :depends-on depends-on)
+                   administrative-policy
+                   (assoc :administrative-policy administrative-policy
+                          :administrative-policy-digest
+                          administrative-policy-digest))]
       (fs/create-dirs (fs/parent (proposal-file forge id)))
       (spit (str (proposal-file forge id)) (pr-str record))
       (println "PROPOSED:" id "card" name "in" (str project) "lane" lane)
@@ -1049,6 +1084,9 @@
                     "`, or be tied to this proposal in a dashboard answer."))
       (println "Then run: route_card.sh commit" id "--operator-said \"<their exact words>\"")
       (println "or, when their answer left a record: route_card.sh commit" id "--approval <request-id>")
+      (when administrative-policy
+        (println (card-lifecycle/policy-presentation
+                  administrative-policy administrative-policy-digest)))
       id)))
 
 (defn invalidate-reason [args]
@@ -1162,30 +1200,74 @@
                                 "' since the proposal; the card will land in '"
                                 current-lane "'."))))
             _ (require-package "pack_web.bb" 'pack-web)
-            create-task! (requiring-resolve 'pack-web/create-task!)]
+            create-task! (requiring-resolve 'pack-web/create-task!)
+            new-task-id (requiring-resolve 'pack-web/new-task-id)
+            administrative-policy
+            (when-let [declared (:administrative-policy proposal)]
+              (let [config (card-lifecycle/load-config project-root)
+                    policy (try
+                             (card-lifecycle/validate-policy
+                              project-root config declared)
+                             (catch Exception error
+                               (fail! "proposal_invalid" 1
+                                      (or (ex-message error)
+                                          "Administrative policy is invalid"))))
+                    digest (card-lifecycle/policy-digest policy)]
+                (when-not (= (:administrative-policy-digest proposal)
+                             digest)
+                  (fail! "proposal_invalid" 1
+                         "Administrative policy changed after presentation"))
+                (when-not (str/includes? (str (:presentation proposal))
+                                         digest)
+                  (fail! "proposal_invalid" 1
+                         "Presented administrative policy digest is missing"))
+                policy))
+            policy-digest
+            (when administrative-policy
+              (card-lifecycle/policy-digest administrative-policy))
+            created-id (new-task-id name)
+            approved-at (now)
+            approval-source
+            (cond-> {:kind (or (:kind record) "operator words")
+                     :via (:via record)}
+              (:record-id record)
+              (assoc :record_id (:record-id record))
+              (record-tied-to-proposal? record id)
+              (assoc :proposal_id id))
+            approved-proposal
+            (cond-> (assoc proposal
+                           :consumed-at approved-at
+                           :approved-at approved-at
+                           :approved-by (:via record)
+                           :approved-text (str/trim (or (:text record) ""))
+                           :approval-source approval-source
+                           :task-id created-id
+                           :created-lane current-lane)
+              administrative-policy
+              (assoc :administrative-policy administrative-policy
+                     :administrative-policy-digest policy-digest
+                     :approved-administrative-policy administrative-policy
+                     :approved-administrative-policy-digest policy-digest
+                     :administrative-policy-approved-at approved-at
+                     :administrative-policy-approval-source approval-source
+                     :administrative-policy-origin :route-proposal))
+            original-proposal (dissoc proposal :resolved-project)]
+        ;; The approval becomes durable before card activation so the shared
+        ;; promotion/lifecycle layer can bind only operator-approved policy.
+        ;; A failed card creation restores the untouched pending proposal.
+        (atomic-write-proposal! file (dissoc approved-proposal :resolved-project))
         (try
-          (create-task! project-root name note)
+          (create-task! project-root name note created-id)
           (catch Exception e
+            (atomic-write-proposal! file original-proposal)
             (exit! 1 (str "Card creation failed: " (.getMessage e)))))
-        (let [created-id (board-task-id project-root name)
+        (let [created-id (or (board-task-id project-root name) created-id)
               created-row (try
                             (created-task-row project-root created-id)
                             (catch Exception e
                               (exit! 1 (.getMessage e))))
               created-lane (:lane created-row)
-              approved-at (now)
-              updated (assoc proposal
-                             :consumed-at approved-at
-                             :approved-at approved-at
-                             :approved-by (:via record)
-                             :approved-text (str/trim (or (:text record) ""))
-                             :approval-source
-                             (cond-> {:kind (or (:kind record) "operator words")
-                                      :via (:via record)}
-                               (:record-id record)
-                               (assoc :record_id (:record-id record))
-                               (record-tied-to-proposal? record id)
-                               (assoc :proposal_id id))
+              updated (assoc approved-proposal
                              :task-id created-id
                              :created-lane created-lane)]
           (spit (str file) (pr-str (dissoc updated :resolved-project)))
@@ -1194,6 +1276,92 @@
            :project-root project-root
            :created-id created-id
            :created-lane created-lane})))))
+
+(defn adopt-administrative! [args]
+  (when (flag? args "--operator-said")
+    (exit! 1 "Administrative adoption requires --approval <answered-operator-request-id>; free-form operator-said is not accepted."))
+  (let [forge (forge-root args)
+        id (proposition-id! (first (positional-args args)))
+        project-value (flag-value args "--project")
+        card-name (flag-value args "--card")
+        task-id (flag-value args "--task-id")
+        policy-file (flag-value args "--policy")
+        approval-id (flag-value args "--approval")
+        project-root (resolve-project-root forge project-value)
+        proposal (read-proposal! forge id)
+        stored (dissoc proposal :resolved-project)
+        policy (try
+                 (card-lifecycle/load-policy-file project-root policy-file)
+                 (catch Exception error
+                   (exit! 1 (or (ex-message error)
+                                "Administrative policy is invalid"))))
+        digest (card-lifecycle/policy-digest policy)]
+    (when (str/blank? (or card-name ""))
+      (exit! 1 "Administrative adoption needs --card <name>"))
+    (when (str/blank? (or task-id ""))
+      (exit! 1 "Administrative adoption needs --task-id <id>"))
+    (when (str/blank? (or approval-id ""))
+      (exit! 1 (str "Administrative adoption requires an answered operator request: "
+                    "--approval <operator-request-id>")))
+    (when-not (= :approved (card-lifecycle/proposal-status stored))
+      (exit! 1 (str "Proposal " id " is not already approved and consumed")))
+    (when-not (and (card-lifecycle/valid-instant? (:approved-at stored))
+                   (not (str/blank? (str (:approved-by stored))))
+                   (not (str/blank? (str (:approved-text stored))))
+                   (card-lifecycle/approval-source-valid?
+                    (:approval-source stored)))
+      (exit! 1 (str "Proposal " id " has no complete route-card approval evidence")))
+    (when-not (= (card-lifecycle/canonical-project project-root)
+                 (card-lifecycle/canonical-project (:project stored)))
+      (exit! 1 "Proposal targets a different project"))
+    (when-not (= (str card-name) (str (:name stored)))
+      (exit! 1 "The active card name does not match the route proposal"))
+    (when-not (= (str task-id) (str (:task-id stored)))
+      (exit! 1 "The active task id does not match the route proposal"))
+    (let [config (card-lifecycle/load-config project-root)
+          active (card-lifecycle/active-card project-root config)]
+      (when-not (and (= (str card-name) (str (:name active)))
+                     (= (str task-id) (str (:id active))))
+        (exit! 1 "Administrative adoption must name the one exact active board card"))
+      (when-let [existing (:administrative-policy stored)]
+        (when-not (and (= existing policy)
+                       (= (:approved-administrative-policy stored) policy)
+                       (= (:approved-administrative-policy-digest stored)
+                          digest))
+          (exit! 1 "Proposal already carries a different administrative policy")))
+      (let [record (approval-from [project-root forge] proposal approval-id nil)
+            text (str (:text record))
+            tied? (record-tied-to-proposal? record id)
+            approved-at (now)
+            approval-source
+            {:kind "operator administrative adoption"
+             :via (:via record)
+             :request_id (:record-id record)
+             :proposal_id id
+             :policy_digest digest}
+            updated
+            (assoc stored
+                   :administrative-policy policy
+                   :administrative-policy-digest digest
+                   :approved-administrative-policy policy
+                   :approved-administrative-policy-digest digest
+                   :administrative-policy-approved-at approved-at
+                   :administrative-policy-approval-source approval-source
+                   :administrative-policy-origin :operator-adopted
+                   :administrative-policy-adopted-at approved-at)]
+        (when-not (and (affirmative? text card-name id tied?)
+                       (str/includes? (str/lower-case text)
+                                      (str/lower-case digest)))
+          (exit! 1 (str "Operator approval must approve " id " or " card-name
+                        " and name the exact policy digest " digest)))
+        (atomic-write-proposal! (proposal-file forge id) updated)
+        (try
+          (card-lifecycle/adopt-active-card! project-root)
+          (catch Exception error
+            (exit! 1 (or (ex-message error)
+                         "Administrative adoption could not bind the active card"))))
+        (println (str "ADOPTED: " id " card " card-name " (" task-id
+                      ") policy " digest))))))
 
 (defn commit! [args]
   (let [forge (forge-root args)
@@ -1309,6 +1477,7 @@
     "propose" (propose! (rest args))
     "invalidate" (invalidate! (rest args))
     "migrate-presentations" (migrate-presentations! (rest args))
+    "adopt-administrative" (adopt-administrative! (rest args))
     "commit" (commit! (rest args))
     "list" (machine-main "list" (rest args))
     "backlog" (machine-main "backlog" (rest args))

@@ -10,6 +10,7 @@
 
 (load-file (str (fs/path (fs/parent *file*) "stage_jobs.bb")))
 (load-file (str (fs/path (fs/parent *file*) "pack_dashboard_request.bb")))
+(load-file (str (fs/path (fs/parent *file*) "card_lifecycle.bb")))
 
 (def usage-text
   (str "Usage:\n"
@@ -540,9 +541,8 @@
   (pack-dashboard-request/create-routed-card!
    root request-id name task-id text))
 
-(defn route! [opts]
-  (let [root (resolve-root opts)
-        name (task-name opts)
+(defn route-locked! [opts root]
+  (let [name (task-name opts)
         task-id (:task-id opts)
         text (or (:text opts) "")
         file (tasks-file root)]
@@ -563,9 +563,27 @@
                   recovery-name (when recover (row-name recover))
                   recovery-id (when recover
                                 (nth (str/split recover #"\t" -1) 4 nil))
+                  lane (if (or (seq active) recover) "queued" "spec")
+                  bound-card
+                  (cond
+                    recover
+                    {:name recovery-name
+                     :id recovery-id
+                     :lane "spec"
+                     :display recovery-name}
+
+                    (= lane "spec")
+                    {:name name
+                     :id task-id
+                     :lane "spec"
+                     :display name}
+
+                    :else nil)
+                  _ (when bound-card
+                      (card-lifecycle/validate-card-binding!
+                       root bound-card))
                   recovery-materialization
                   (when recover (materialize-queued-row! root recover))
-                  lane (if (or (seq active) recover) "queued" "spec")
                   activated-at (timestamp)
                   row (task-row name lane activated-at task-id)
                   recovered-rows (if recover
@@ -579,13 +597,12 @@
                                    rows)]
               (try
                 (when recover
-                  (record-activation! root recovery-id activated-at)
-                  (ensure-promotion-request!
-                   root (request-id recovery-id) recovery-name recovery-id
-                   (:text recovery-materialization)))
+                  (record-activation! root recovery-id activated-at))
                 (when (= lane "spec")
                   (record-activation! root task-id activated-at))
                 (write-rows file (conj recovered-rows row))
+                (when bound-card
+                  (card-lifecycle/bind-promoted-card! root bound-card))
                 (write-body! root name text)
                 (when-not (= lane "queued")
                   (write-task-doc! root name text))
@@ -593,6 +610,9 @@
                   recover
                   (do
                     (fs/delete-if-exists (fs/path root ".swarmforge" "project-idle"))
+                    (ensure-promotion-request!
+                     root (request-id recovery-id) recovery-name recovery-id
+                     (:text recovery-materialization))
                     (println (str "RECOVERED:" recovery-name ":" recovery-id))
                     (println (str "QUEUED:" name ":" task-id)))
 
@@ -609,6 +629,13 @@
                     (cleanup-created-task-doc! root recovery-name
                                                recovery-materialization))
                   (throw error))))))))))
+
+(defn route! [opts]
+  (let [root (resolve-root opts)]
+    (if (single-agent? root)
+      (card-lifecycle/with-state-lock
+       root #(route-locked! opts root))
+      (route-locked! opts root))))
 
 (defn promotion-file [root completed-id]
   (fs/path root ".swarmforge" "card-promotions"
@@ -647,30 +674,42 @@
           _ (when-not (contains? #{"queued" "spec"} target-lane)
               (exit! 1 (str "Promotion target is in unexpected lane "
                             target-lane ": " target-name)))
+          promoted-id (or (:promoted-id promotion) target-id)
+          bound-card {:name target-name
+                      :id promoted-id
+                      :lane "spec"
+                      :display target-name}
+          _ (card-lifecycle/validate-card-binding! root bound-card)
           note-text (row-note-body! root target)
-          materialization (materialize-task-doc! root target-name note-text)]
+          materialization (materialize-task-doc! root target-name note-text)
+          before-board (if (fs/regular-file? file) (slurp (str file)) "")
+          config (when (single-agent? root)
+                   (card-lifecycle/load-config root))
+          before-state (when config
+                         (card-lifecycle/snapshot-state root (:task config)))]
       (try
-        (let [activated-at (timestamp)]
+        (let [activated-at (timestamp)
+              after-active
+              (mapv #(if (= (row-name %) target-name)
+                       (rewrite-lane % target-name "spec" activated-at)
+                       %)
+                    rows)]
           (when (= target-lane "queued")
             (record-activation! root
-                                (or (:promoted-id promotion) target-id)
+                                promoted-id
                                 activated-at))
+          (atomic-spit! file (str (str/join "\n" after-active) "\n"))
+          (card-lifecycle/bind-promoted-card! root bound-card)
           (ensure-promotion-request! root (:request-id promotion)
                                      target-name
-                                     (or (:promoted-id promotion) target-id)
+                                     promoted-id
                                      note-text)
-          (when (= target-lane "queued")
-            (atomic-spit!
-             file
-             (str (str/join
-                   "\n"
-                   (mapv #(if (= (row-name %) target-name)
-                            (rewrite-lane % target-name "spec" activated-at)
-                            %)
-                         rows))
-                  "\n")))
           (fs/delete-if-exists (fs/path root ".swarmforge" "project-idle")))
         (catch Throwable error
+          (atomic-spit! file before-board)
+          (when config
+            (card-lifecycle/restore-state!
+             root (:task config) before-state))
           (cleanup-created-task-doc! root target-name materialization)
           (throw error))))
     (write-promotion! root (:completed-id promotion)
@@ -680,10 +719,8 @@
                   (:promoted-id promotion) ":" (:request-id promotion)))
     (:request-id promotion)))
 
-(defn complete-promote! [opts]
-  (let [root (resolve-root opts)
-        completed-name (task-name opts)
-        file (tasks-file root)]
+(defn complete-promote-locked! [opts root completed-name]
+  (let [file (tasks-file root)]
     (require-value! completed-name "task name")
     (with-board-lock
       root
@@ -757,6 +794,15 @@
 
                   :promoting
                   (promote-recorded! root file after-done promotion))))))))))
+
+(defn complete-promote! [opts]
+  (let [root (resolve-root opts)
+        completed-name (task-name opts)]
+    (require-value! completed-name "task name")
+    (if (single-agent? root)
+      (card-lifecycle/with-state-lock
+       root #(complete-promote-locked! opts root completed-name))
+      (complete-promote-locked! opts root completed-name))))
 
 (def commands
   {"create" create!

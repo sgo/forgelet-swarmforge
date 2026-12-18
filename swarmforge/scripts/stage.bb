@@ -17,6 +17,7 @@
 
 (def script-dir (fs/parent *file*))
 (load-file (str (fs/path script-dir "pack_dashboard_request.bb")))
+(load-file (str (fs/path script-dir "card_lifecycle.bb")))
 
 (def usage-text
   (str "Usage:\n"
@@ -582,7 +583,11 @@
 
 (defn bind-active-card! [root config state]
   (if (single-agent? root)
-    (assoc state :card (active-card! root config))
+    (try
+      (card-lifecycle/bind-active-card! root config state)
+      (catch Exception error
+        (exit! 1 (or (ex-message error)
+                     "Could not bind the active board card"))))
     state))
 
 (defn hydrate-state-card [root config state]
@@ -1088,6 +1093,8 @@
 
 (declare active-card-board-lane!)
 (declare ensure-current-spec-approval!)
+(declare administrative-policy-bound?)
+(declare completed-card-current?)
 
 (defn launch-stage-job!
   [root config state stage tree fingerprint options]
@@ -1648,6 +1655,10 @@
                                 (recorded? state name fingerprints))
         orphan-jobs (remove #(= current-job-id (:id %))
                             (stage-jobs/blocking-views root))]
+    (when (administrative-policy-bound? state)
+      (exit! 1 (str "Administrative policy waives product stage " name
+                    " for " (get-in state [:card :name])
+                    "; use stage complete after its declared hook")))
     (when (:retry options)
       (when-not (and current-view (retry-ready? current-view))
         (exit! 1 "Only a failed, timed-out, cancelled, interrupted, unknown or missing-process stage job can be retried"))
@@ -2160,7 +2171,8 @@
        :error (or (ex-message error) "Task report is malformed")})))
 
 (defn completion-report [root config state tree]
-  (if (and (= tree (get-in state [:complete :tree]))
+  (if (and (completed-card-current? state)
+           (= tree (get-in state [:complete :tree]))
            (map? (get-in state [:complete :operator_acceptance])))
     (get-in state [:complete :operator_acceptance])
     (safe-task-report root config state)))
@@ -2170,8 +2182,10 @@
           (remove :optional (:stages config))))
 
 (defn completion-summary [root config state tree fingerprints]
-  (let [automation? (required-stages-current? config state fingerprints)
-        completed? (= tree (get-in state [:complete :tree]))
+  (let [automation? (or (administrative-policy-bound? state)
+                        (required-stages-current? config state fingerprints))
+        completed? (and (completed-card-current? state)
+                        (= tree (get-in state [:complete :tree])))
         report (completion-report root config state tree)]
     (cond
       (not automation?) "automation incomplete"
@@ -2218,6 +2232,11 @@
                              nil)))]
     (cond
       attempt-status attempt-status
+      (and (administrative-policy-bound? state)
+           (contains? (set (get-in state
+                                   [:administrative-policy :waived-stages]))
+                      name))
+      "waived"
       (and record (recorded? state name fingerprints)) "done"
       record "stale"
       (:optional stage) "n/a"
@@ -2297,11 +2316,14 @@
       :clean (= tree head)
       :completion_status (completion-summary root config state tree fingerprints)
       :automation_complete
-      (required-stages-current? config state fingerprints)
+      (or (administrative-policy-bound? state)
+          (required-stages-current? config state fingerprints))
       :operator_acceptance report
       :spec_approval_mode (name (spec-approval-mode root))
       :spec_approved (spec-approved? root config state)
-      :complete (get-in state [:complete :tree])
+      :complete (when (and (completed-card-current? state)
+                           (= tree (get-in state [:complete :tree])))
+                  (get-in state [:complete :tree]))
       :running (:running state)
       :job (active-job-summary root state)
       :stages (mapv (fn [stage]
@@ -2399,19 +2421,8 @@
            (str "." task ".complete.lock")))
 
 (defn with-completion-lock [root task f]
-  (let [lock-file (completion-lock-file root task)]
-    (fs/create-dirs (fs/parent lock-file))
-    (with-open [channel
-                (java.nio.channels.FileChannel/open
-                 lock-file
-                 (into-array java.nio.file.StandardOpenOption
-                             [java.nio.file.StandardOpenOption/CREATE
-                              java.nio.file.StandardOpenOption/WRITE]))]
-      (let [lock (.lock channel)]
-        (try
-          (f)
-          (finally
-            (.close lock)))))))
+  ;; `card-lifecycle` owns the same lock file for promotion and adoption.
+  (card-lifecycle/with-state-lock root task f))
 
 (defn card-lane [root card]
   (when card
@@ -2448,13 +2459,19 @@
                           (if (fs/regular-file? project-script)
                             project-script
                             (fs/path script-dir "pack_board.bb")))
+          lock-env (assoc (into {} (System/getenv))
+                          "SWARMFORGE_STAGE_STATE_LOCK_HELD"
+                          (card-lifecycle/state-lock-token
+                           root (:task config)))
           result (when (and (single-agent? root)
                             (some #(= (:name card) (:name %)) (board-rows root)))
                    (if (fs/executable? pack-board-sh)
                      (sh/sh (str pack-board-sh) "complete-promote"
-                            "--name" (:name card) "--root" (str root))
+                            "--name" (:name card) "--root" (str root)
+                            :env lock-env)
                      (sh/sh "bb" (str pack-board-bb) "complete-promote"
-                            "--name" (:name card) "--root" (str root))))]
+                            "--name" (:name card) "--root" (str root)
+                            :env lock-env)))]
       (if result
         (do
           (when-not (zero? (:exit result))
@@ -2466,6 +2483,93 @@
         (do
           (update-board! root config card "done")
           "")))))
+
+(defn administrative-policy-bound? [state]
+  (and (= card-lifecycle/policy-schema
+          (:schema (:administrative-policy state)))
+       (map? (:administrative-policy-approval state))))
+
+(defn completed-card-current? [state]
+  (card-lifecycle/completion-belongs-to-current-card? state))
+
+(defn verified-administrative-policy [root config state]
+  (let [card (:card state)
+        recorded (:administrative-policy state)
+        approval (:administrative-policy-approval state)]
+    (when-not card
+      (exit! 1 "No active card is bound to stage state"))
+    (let [live (try
+                 (card-lifecycle/approved-administrative-binding
+                  root config card)
+                 (catch Exception error
+                   (exit! 1 (or (ex-message error)
+                                "Administrative policy is invalid"))))]
+      (cond
+        (and recorded (nil? live))
+        (exit! 1 (str "Administrative policy for " (:name card)
+                      " is no longer approved"))
+
+        (and (nil? recorded) live)
+        (exit! 1 (str "Approved administrative policy for " (:name card)
+                      " is not bound into stage state; use operator adoption "
+                      "for a pre-feature active card"))
+
+        recorded
+        (do
+          (when-not (and (= recorded (:policy live))
+                         (map? approval)
+                         (= (:proposal-id approval) (:proposal-id live))
+                         (= (:policy-digest approval) (:policy-digest live))
+                         (= (:approved-at approval) (:approved-at live)))
+            (exit! 1 "Bound administrative policy does not match its approved proposal"))
+          live)
+
+        :else nil))))
+
+(defn administrative-hook-file [root event]
+  (fs/path root "swarmforge" "hooks" (str event ".sh")))
+
+(defn require-administrative-hook! [root event]
+  (let [hook (administrative-hook-file root event)]
+    (when-not (and (fs/regular-file? hook)
+                   (not (Files/isSymbolicLink hook))
+                   (fs/executable? hook))
+      (exit! 1 (str "Administrative hook is missing or not executable: "
+                    "swarmforge/hooks/" event ".sh")))
+    hook))
+
+(defn run-administrative-hook! [root card hook]
+  (let [event (:event hook)
+        _ (require-administrative-hook! root event)
+        runner (fs/path script-dir "run_hook.sh")
+        result (if (fs/executable? runner)
+                 (sh/sh (str runner) event
+                        "--task" (:name card)
+                        "--commit" (or (head-commit root) "")
+                        "--from" "administrative"
+                        "--role" (requested-role root)
+                        "--allow-active"
+                        :dir (str root))
+                 {:exit 127 :out "" :err ""})
+        output (str (:out result) (:err result))
+        expected (str "--- hook " event " exit 0 ---")
+        failed? (or (not (zero? (:exit result)))
+                    (str/includes? output "HOOK_FAILED")
+                    (str/includes? output "HOOK_IGNORED")
+                    (str/includes? output "HOOK_DEFERRED")
+                    (not (str/includes? output expected)))]
+    (when (seq (:out result)) (print (:out result)))
+    (when (seq (:err result))
+      (binding [*out* *err*] (print (:err result))))
+    (flush)
+    (when failed?
+      (exit! 1 (str "Administrative hook " event
+                    " failed for card " (:name card))))
+    {:kind (name (:kind hook))
+     :event event
+     :status "completed"
+     :runner_exit 0
+     :at (now)}))
 
 (defn completion-hook-status [result]
   (let [output (str (:out result) "\n" (:err result))]
@@ -2513,8 +2617,9 @@
                                :started_at (now)})
             _ (save-state root (:task config) running)
             outcome (run-completion-hook! root card)]
-        (save-state root (:task config)
-                    (assoc-in running [:complete :hook] outcome))))))
+        (let [updated (assoc-in running [:complete :hook] outcome)]
+          (save-state root (:task config) updated)
+          updated)))))
 
 (defn reconcile-routed-card-request! [root card state]
   (if-let [completed
@@ -2527,6 +2632,58 @@
       (assoc-in state [:complete :routed_request] completed))
     state))
 
+(defn assert-current-bound-card! [root config state]
+  (if (single-agent? root)
+    (let [bound (:card state)
+          active (active-card! root config)]
+      (when-not (card-lifecycle/same-card? bound active)
+        (exit! 1 (str "Bound card " (or (:name bound) "(none)")
+                      " (" (or (:id bound) "none")
+                      ") does not match active card "
+                      (:name active) " (" (:id active) ")")))
+      active)
+    (:card state)))
+
+(defn assert-clean-completion-head! [root tree head commit]
+  (when-not (and (= head (head-tree root))
+                 (= commit (head-commit root)))
+    (exit! 1 "HEAD moved while completing the card; commit the reviewable completion tree and retry"))
+  (when-not (= tree (worktree-tree root))
+    (let [status (str/trim (:out (git root "status" "--porcelain")))]
+      (exit! 1 "The working tree is not committed:"
+             (when (seq status) status)))))
+
+(defn administrative-completion-policy [policy-binding]
+  (let [policy (:policy policy-binding)]
+    {:kind :administrative-waiver
+     :proposal-id (:proposal-id policy-binding)
+     :policy-digest (:policy-digest policy-binding)
+     :reason (:reason policy)
+     :waived-stages (vec (:waived-stages policy))
+     :hook (:hook policy)
+     :approved-at (:approved-at policy-binding)
+     :approval-source (:approval-source policy-binding)
+     :origin (:origin policy-binding)}))
+
+(defn product-stage-completion-policy [config]
+  {:kind :product-stages
+   :required-stages (vec (remove :optional (:stages config)))
+   :recorded-stages (vec (map :name (:stages config)))})
+
+(defn finalize-promotion! [root config completed-state promoted]
+  (let [disk-state (if (fs/regular-file? (state-file root (:task config)))
+                     (load-state root (:task config))
+                     completed-state)
+        state (reconcile-routed-card-request!
+               root
+               (:card (:complete completed-state))
+               (assoc-in disk-state [:complete :promotion_output] promoted))
+        state (card-lifecycle/completion-history-with-state state)
+        _ (save-state root (:task config) state)
+        state (ensure-completion-hook! root config state)]
+    (save-state root (:task config) state)
+    state))
+
 (defn replay-completion!
   "Finish or report a completion already recorded for this HEAD tree. The
   creation of the completion record is the idempotency boundary: once it exists,
@@ -2534,14 +2691,14 @@
   reruns the hook."
   [root config state]
   (let [{:keys [tree card] :as complete} (:complete state)]
-    (when (and (map? complete)
-               (= tree (head-tree root)))
+    (when (and (completed-card-current? state)
+               (map? complete)
+               (= tree (head-tree root))
+               (or (nil? (:commit complete))
+                   (= (:commit complete) (head-commit root))))
       (let [promoted (promote-completed-card!
                       root config card (:promotion_output complete))
-            state (assoc-in state [:complete :promotion_output] promoted)
-            state (reconcile-routed-card-request! root card state)
-            _ (save-state root (:task config) state)
-            state (ensure-completion-hook! root config state)
+            state (finalize-promotion! root config state promoted)
             report (:operator_acceptance complete)]
         (println (operator-acceptance-summary report))
         (doseq [line (operator-acceptance-lines report)]
@@ -2554,6 +2711,7 @@
     nil
     (let [tree (worktree-tree root)
           head (head-tree root)
+          commit (head-commit root)
           fingerprints (stage-fingerprints root config state)]
       (when-let [problem (deploy-configuration-problem root config)]
         (exit! 1 problem))
@@ -2563,37 +2721,57 @@
         (let [status (str/trim (:out (git root "status" "--porcelain")))]
           (exit! 1 "The working tree is not committed:"
                  (when (seq status) status))))
-      (let [missing (->> (:stages config)
-                         (remove :optional)
-                         (remove #(recorded? state (:name %) fingerprints))
-                         (map :name)
-                         vec)]
+      (let [report (try
+                     (task-report root config state)
+                     (catch Exception error
+                       (exit! 1 (or (ex-message error)
+                                    "Task report is malformed"))))
+            _ (assert-current-bound-card! root config state)
+            administrative (verified-administrative-policy root config state)
+            missing (when-not administrative
+                      (->> (:stages config)
+                           (remove :optional)
+                           (remove #(recorded? state (:name %) fingerprints))
+                           (map :name)
+                           vec))]
         (when (seq missing)
           (exit! 1 (str "Stages not current: " (str/join ", " missing))))
-        (let [report (try
-                       (task-report root config state)
-                       (catch Exception error
-                         (exit! 1 (or (ex-message error)
-                                      "Task report is malformed"))))
+        (let [administrative-hook
+              (when administrative
+                (run-administrative-hook!
+                 root (:card state) (:hook (:policy administrative))))
+              _ (when administrative
+                  ;; The declared hook must not move the completion commit or
+                  ;; leave tracked work behind.
+                  (assert-clean-completion-head! root tree head commit))
+              hook (if (and administrative
+                            (= "completion"
+                               (:kind administrative-hook)))
+                     (assoc administrative-hook :administrative true)
+                     {:event "card-complete"
+                      :status "pending"
+                      :at (now)})
               complete-state
-              (assoc state :complete {:tree tree
-                                      :at (now)
-                                      :card (:card state)
-                                      :hook {:event "card-complete"
-                                             :status "pending"
-                                             :at (now)}
-                                      :task_report
-                                      {:verification_recorded
-                                       (:verification_recorded report)}
-                                      :operator_acceptance report})]
+              (assoc state :complete
+                     (cond-> {:tree tree
+                              :commit commit
+                              :at (now)
+                              :card (:card state)
+                              :hook hook
+                              :completion-policy
+                              (if administrative
+                                (administrative-completion-policy administrative)
+                                (product-stage-completion-policy config))
+                              :task_report
+                              {:verification_recorded
+                               (:verification_recorded report)}
+                              :operator_acceptance report}
+                       administrative-hook
+                       (assoc :administrative-hook administrative-hook)))]
           (save-state root (:task config) complete-state)
           (let [card (or (:card state) (fallback-card root config []))
                 promoted (promote-completed-card! root config card "")
-                state (assoc-in complete-state
-                                [:complete :promotion_output] promoted)
-                state (reconcile-routed-card-request! root card state)
-                _ (save-state root (:task config) state)
-                state (ensure-completion-hook! root config state)]
+                _ (finalize-promotion! root config complete-state promoted)]
             (println (operator-acceptance-summary report))
             (doseq [line (operator-acceptance-lines report)]
               (println line))

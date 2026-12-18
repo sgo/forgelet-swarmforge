@@ -462,6 +462,52 @@ conflicting queued notes fail closed and leave the row queued. Removing a queued
 row preserves the board body and removes only an exact tracked copy, so an
 active card's reviewed tree is not dirtied by later queued cards.
 
+An operator may approve an administrative route card for work that should not
+rerun product stages, such as publishing an already-reviewed artifact. The
+proposal carries a structured EDN policy introduced with
+`route_card.sh propose ... --administrative-policy <file>`. The declaration
+contains exactly a bounded reason, every required non-optional stage name in
+`waived-stages`, and one hook:
+
+```edn
+{:reason "Publish the already-reviewed artifact"
+ :waived-stages ["spec" "code" "clean" "docs"]
+ :hook {:kind :verification :event "administrative-verify"}}
+```
+
+A `:verification` hook names another executable
+`swarmforge/hooks/<event>.sh` that must succeed before completion. A
+`:completion` hook must use event `card-complete`; it is the project completion
+hook, runs once as the completion gate, and is not run again after promotion.
+The ordinary route-card proposal presentation and approval remain the only
+approval gate. Promotion binds the approved policy into stage state before it
+creates the next routed request, archives the previous completion under
+`:completion-history`, and leaves no product-stage records for the
+administrative card.
+
+`stage complete` accepts a bound administrative policy only when the board has
+exactly the bound active card and task id, the worktree is clean at the exact
+completion commit, the live proposal still matches the bound digest, and the
+declared hook succeeds without moving `HEAD` or dirtying the tree. Its durable
+completion record has `:completion-policy {:kind :administrative-waiver ...}`
+with the approved reason and waived stages. It does not set product-stage
+records. Normal cards continue to require every non-optional stage.
+
+For one active card created before structured policies existed, an operator may
+recover it without editing stage state directly:
+
+```sh
+route_card.sh adopt-administrative <proposal-id> \
+  --project <project> --card <name> --task-id <id> \
+  --policy <edn-file> --approval <answered-operator-request-id> \
+  --forge-root <forge>
+```
+
+The proposal must already be approved and consumed for that exact active card.
+The answered operator request must approve the proposal or card and contain the
+policy digest printed with the structured declaration. `--operator-said` is
+refused, and no stage or MCP command can bind, force or choose a waiver.
+
 An active card's dashboard request is a no-reply work event with
 `event_source: operator`, `event_kind: routed-card`, `reply_policy: none`, and
 its exact `task_id`. The agent receives it as a `[system <request-id>]` message;
