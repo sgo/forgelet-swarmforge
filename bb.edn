@@ -11,6 +11,7 @@
                 (require 'swarmforge.stage-test)
                 (require 'swarmforge.agent-runner-test)
                 (require 'swarmforge.agent-project-test)
+                (require 'swarmforge.project-policy-test)
                 (require 'swarmforge.administrative-card-test)
                 (require 'swarmforge.runtime-upgrade-test)
                 (require 'swarmforge.runtime-identity-acceptance-test)
@@ -25,6 +26,7 @@
                                                                     'swarmforge.stage-test
                                                                     'swarmforge.agent-runner-test
                                                                     'swarmforge.agent-project-test
+                                                                    'swarmforge.project-policy-test
                                                                     'swarmforge.administrative-card-test
                                                                     'swarmforge.runtime-upgrade-test
                                                                     'swarmforge.runtime-identity-acceptance-test

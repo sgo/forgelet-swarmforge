@@ -259,7 +259,7 @@ A forge can hold a project owned by one agent instead of a pack. From a layer
 checkout:
 
 ```sh
-./get-agent-project <name> --forge <forge-root> [--agent codex|claude|copilot|grok]
+./get-agent-project <name> --forge <forge-root> [--spec-policy project|family] [--agent codex|claude|copilot|grok]
 ```
 
 The nested project's `swarm` launcher belongs to that project and executes
@@ -268,10 +268,21 @@ never rewritten by forge runtime composition or upgrade.
 
 The default `generic` template chooses no language or build tool. It creates
 the single-agent shell, mission, selected agent, Git, board/messaging runtime,
-feature and task locations, and neutral instructions. Its non-spec stages fail
-closed through `scripts/stage-placeholder.sh` until the first card writes
+task locations, project-spec feature location when selected, and neutral
+instructions. Its implementation and quality stages fail closed through
+`scripts/stage-placeholder.sh` until the first card writes
 `swarmforge/language.conf`, establishes that language's gates, and replaces the
 placeholders. Neither `standard` nor `library` implies a language.
+
+`--spec-policy project` is the default and preserves the project-owned `spec`
+stage, Gherkin bundle, and Gherkin mutation in `harden`. A new project created
+with `--spec-policy family` records `spec_policy=family` in
+`swarmforge/spec-policy.conf`; it has no project `spec` stage or project
+Gherkin, starts routed cards in the first required implementation lane, permits
+commits under that explicit policy, and keeps language mutation in `harden`.
+The composer accepts only `project` or `family`; it does not accept stage
+commands or a custom stage list. Existing projects without the file keep the
+project policy, and upgrades do not migrate them.
 
 The complete Java/Maven scaffold remains available explicitly:
 

@@ -9,6 +9,8 @@
            [java.nio.channels FileChannel]
            [java.nio.file Files LinkOption OpenOption StandardOpenOption]))
 
+(load-file (str (fs/path (fs/parent *file*) "project_policy.bb")))
+
 (def policy-schema "forgelet.administrative-policy/v1")
 (def policy-input-keys #{:reason :waived-stages :hook})
 (def policy-keys (conj policy-input-keys :schema))
@@ -46,6 +48,11 @@
       (fail! "Project stages.edn has no stages"
              {:reason :stages-malformed}))
     (assoc config :file (str file))))
+
+(defn initial-route-lane [root]
+  (if (project-policy/family? root)
+    (project-policy/initial-stage-lane root (load-config root))
+    "spec"))
 
 (defn required-stage-names [config]
   (->> (:stages config)

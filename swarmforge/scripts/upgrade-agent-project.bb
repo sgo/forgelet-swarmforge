@@ -6,6 +6,9 @@
             [clojure.pprint :as pprint]
             [clojure.string :as str]))
 
+(load-file (str (fs/path (fs/parent (fs/absolutize *file*))
+                         "project_policy.bb")))
+
 (def docs-stage
   {:name "docs"
    :runs [["scripts/check-documentation.sh"]]
@@ -49,6 +52,27 @@
        "evidence is tied to the Git tree, so committing unchanged contents does not\n"
        "invalidate a stage that has passed. Before deployment, commit and push the final\n"
        "reviewed tree.\n"
+       commit-policy-end))
+
+(def family-policy-block
+  (str policy-begin "\n"
+       "## Specification policy\n\n"
+       "This project records `spec_policy=family` in\n"
+       "`swarmforge/spec-policy.conf`. The Family owns its acceptance\n"
+       "specifications. Do not create project Gherkin, propose a project spec, or\n"
+       "request spec approval. The stage graph has no `spec` stage; routed cards\n"
+       "enter the first implementation stage directly.\n"
+       policy-end))
+
+(def family-commit-policy-block
+  (str commit-policy-begin "\n"
+       "## Commit working checkpoints\n\n"
+       "The Family specification policy replaces the project spec-bundle guard.\n"
+       "Commit coherent working checkpoints as they are completed without using\n"
+       "`--no-verify`. Keep each checkpoint reviewable and free of unrelated or\n"
+       "generated files. Stage evidence is tied to the Git tree, so committing\n"
+       "unchanged contents does not invalidate a stage that has passed. Before\n"
+       "deployment, commit and push the final reviewed tree.\n"
        commit-policy-end))
 
 (def clarification-begin
@@ -324,6 +348,18 @@
 
 (defn -main [& args]
   (let [root (fs/absolutize (or (option args "--root") "."))
+        spec-policy (try
+                      (project-policy/read-policy root)
+                      (catch Exception error
+                        (fail! (or (ex-message error)
+                                   "Invalid spec-policy configuration"))))
+        family-policy? (= :family spec-policy)
+        policy-block (if family-policy?
+                       family-policy-block
+                       policy-block)
+        commit-policy-block (if family-policy?
+                              family-commit-policy-block
+                              commit-policy-block)
         template (fs/absolutize
                   (or (option args "--template")
                       (fail! "--template is required")))
@@ -354,7 +390,8 @@
                                     "check-e2e.bb")
         maven? (or (fs/regular-file? (fs/path root "pom.xml"))
                    (fs/regular-file? (fs/path root ".mvn" "maven.config")))
-        gherkin-mutation-adopted? (gherkin-mutation-adopted? root)
+        gherkin-mutation-adopted? (and (not family-policy?)
+                                       (gherkin-mutation-adopted? root))
         legacy-mutation-script
         (fs/path root "scripts" "run-acceptance-mutation.sh")
         release-target (configured-release-target root)

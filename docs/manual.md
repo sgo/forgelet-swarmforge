@@ -108,12 +108,27 @@ does not require an agent-written answer.
 `qa` lifecycle placeholder and library uses `verify`. Neither selects a
 language or build tool.
 
+Creation also accepts `--spec-policy project|family` (or the
+`spec_policy=project|family` spelling). `project` is the default and writes
+`spec_policy=project` under `swarmforge/spec-policy.conf`; omitting a policy
+file in an existing project keeps the same meaning. `family` is an explicit
+opt-in for a newly created project whose acceptance specifications belong to
+the forge repository. Its stage graph removes `spec`, the composer omits
+project features and acceptance harnesses, routed cards enter the first
+required implementation lane, and `harden` retains language mutation without
+Gherkin mutation. The pre-commit hook honors only that recorded, validated
+project policy; missing or malformed policy files still require an approved
+project spec bundle or fail closed. Ordinary upgrades preserve an existing
+policy and stage graph and never infer `family`.
+
 Generic creation contains no `swarmforge/language.conf`, POM, Gradle files,
 Java acceptance source, snapshot installer or release configuration. Its
 non-spec stages invoke `scripts/stage-placeholder.sh`, which exits nonzero with
 instructions to choose a language, write `swarmforge/language.conf`, establish
 the language's gates, and replace the placeholders. The `spec` stage is usable
-immediately.
+immediately under the default project policy. Under `family`, there is no
+project `spec` stage or `features/` directory and the first card establishes
+language gates without adding project Gherkin.
 
 The explicit `--template java-maven` starter preserves the complete Java/Maven
 scaffold, including its language choice and Maven-specific stages. The

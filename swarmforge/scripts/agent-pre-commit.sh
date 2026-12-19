@@ -30,6 +30,69 @@ if [[ "${SWARMFORGE_MANAGED_RUNTIME_SYNC:-}" == "1" && -n "$staged" ]]; then
   [[ "$managed_runtime" == "true" ]] && exit 0
 fi
 
+# Family-spec is a committed project configuration, not an inference from an
+# absent features directory and not an agent-supplied environment override.
+# A missing file keeps the historical project-spec gate. A malformed or
+# unsupported file fails closed before any helper can report approval.
+parse_spec_policy() {
+  spec_policy=""
+  spec_policy_count=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+    case "$trimmed" in
+      spec_policy=project|spec_policy=family)
+        spec_policy="${trimmed#spec_policy=}"
+        spec_policy_count=$((spec_policy_count + 1))
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done
+  [[ "$spec_policy_count" -eq 1 ]] || return 1
+  case "$spec_policy" in
+    project|family) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+policy_file="$root/swarmforge/spec-policy.conf"
+if [[ -e "$policy_file" || -L "$policy_file" ]]; then
+  refuse_invalid_policy() {
+    cat >&2 <<'MSG'
+Commit refused: swarmforge/spec-policy.conf is malformed or unsupported.
+Use exactly one spec_policy=project or spec_policy=family assignment.
+A missing policy defaults to project; an invalid policy never exempts a commit.
+Do not use --no-verify.
+MSG
+    exit 1
+  }
+  refuse_unrecorded_family() {
+    cat >&2 <<'MSG'
+Commit refused: Family-spec policy is not recorded at HEAD.
+Create projects with the policy; do not introduce it through an ordinary commit.
+Do not use --no-verify.
+MSG
+    exit 1
+  }
+  [[ -f "$policy_file" && ! -L "$policy_file" ]] ||
+    refuse_invalid_policy
+  parse_spec_policy < "$policy_file" || refuse_invalid_policy
+  case "$spec_policy" in
+    project) ;;
+    family)
+      head_policy="$(git -C "$root" show HEAD:swarmforge/spec-policy.conf 2>/dev/null || true)"
+      parse_spec_policy <<< "$head_policy" || refuse_unrecorded_family
+      [[ "$spec_policy" == "family" ]] || refuse_unrecorded_family
+      exit 0
+      ;;
+    *) refuse_invalid_policy ;;
+  esac
+fi
+
 export PATH="/opt/homebrew/bin:${HOME:-}/.local/bin:$PATH"
 
 helper="${SWARMFORGE_STAGE_HELPER:-}"

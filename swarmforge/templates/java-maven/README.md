@@ -72,12 +72,23 @@ GitHub Packages belongs exclusively to the optional release path.
 `swarmforge/release.conf` names that target; ordinary card completion does not
 write to it.
 
+## Specification policy
+
+`swarmforge/spec-policy.conf` records `spec_policy=project` or
+`spec_policy=family`. Project policy includes the `spec` stage, project
+`features/*.feature`, the acceptance harness, spec approval, and Gherkin
+mutation in `harden`. Family policy removes those project-spec artifacts and
+leaves acceptance specifications with the Family repository. Family-routed
+cards enter `code`, commits require no project spec bundle, `qa`/`verify` run
+language checks without Gherkin, and `harden` retains PIT language mutation
+without Gherkin mutation. A missing policy file means `project`.
+
 ## Acceptance
 
-The approved Gherkin is executed, not just translated into hand-written tests.
-`acceptance/src` carries the parser IR reader, the step dispatcher, and the
-per-scenario state. Add a `StepHandler` for every step shape; each handler
-calls the project's public API.
+Under project policy, the approved Gherkin is executed, not just translated
+into hand-written tests. `acceptance/src` carries the parser IR reader, the
+step dispatcher, and the per-scenario state. Add a `StepHandler` for every step
+shape; each handler calls the project's public API.
 
 ```sh
 scripts/run-acceptance-tests.sh
@@ -87,7 +98,7 @@ The script compiles the harness separately from the Maven modules, so it works
 for a single module or a reactor. It writes `target/acceptance/acceptance.log`
 and fails on an unhandled or ambiguous step.
 
-Gherkin mutation runs in `harden`:
+Under project policy, Gherkin mutation runs in `harden`:
 
 ```sh
 scripts/run-acceptance-tests.sh --prepare

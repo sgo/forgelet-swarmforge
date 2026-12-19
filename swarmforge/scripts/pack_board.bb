@@ -563,19 +563,22 @@
                   recovery-name (when recover (row-name recover))
                   recovery-id (when recover
                                 (nth (str/split recover #"\t" -1) 4 nil))
-                  lane (if (or (seq active) recover) "queued" "spec")
+                  entry-lane (if (single-agent? root)
+                               (card-lifecycle/initial-route-lane root)
+                               "spec")
+                  lane (if (or (seq active) recover) "queued" entry-lane)
                   bound-card
                   (cond
                     recover
                     {:name recovery-name
                      :id recovery-id
-                     :lane "spec"
+                     :lane entry-lane
                      :display recovery-name}
 
-                    (= lane "spec")
+                    (= lane entry-lane)
                     {:name name
                      :id task-id
-                     :lane "spec"
+                     :lane entry-lane
                      :display name}
 
                     :else nil)
@@ -590,7 +593,7 @@
                                    (mapv #(if (= (row-name %) recovery-name)
                                             (rewrite-lane %
                                                           recovery-name
-                                                          "spec"
+                                                          entry-lane
                                                           activated-at)
                                             %)
                                          rows)
@@ -598,7 +601,7 @@
               (try
                 (when recover
                   (record-activation! root recovery-id activated-at))
-                (when (= lane "spec")
+                (when (= lane entry-lane)
                   (record-activation! root task-id activated-at))
                 (write-rows file (conj recovered-rows row))
                 (when bound-card
@@ -616,7 +619,7 @@
                     (println (str "RECOVERED:" recovery-name ":" recovery-id))
                     (println (str "QUEUED:" name ":" task-id)))
 
-                  (= lane "spec")
+                  (= lane entry-lane)
                   (let [rid (request-id task-id)]
                     (fs/delete-if-exists (fs/path root ".swarmforge" "project-idle"))
                     (ensure-promotion-request! root rid name task-id text)
@@ -671,13 +674,16 @@
       (exit! 1 (str "Promotion target is missing from the board: "
                     (:promoted-name promotion))))
     (let [[target-name target-lane _ _ target-id] (str/split target #"\t" -1)
-          _ (when-not (contains? #{"queued" "spec"} target-lane)
+          entry-lane (if (single-agent? root)
+                       (card-lifecycle/initial-route-lane root)
+                       "spec")
+          _ (when-not (contains? #{"queued" entry-lane} target-lane)
               (exit! 1 (str "Promotion target is in unexpected lane "
                             target-lane ": " target-name)))
           promoted-id (or (:promoted-id promotion) target-id)
           bound-card {:name target-name
                       :id promoted-id
-                      :lane "spec"
+                      :lane entry-lane
                       :display target-name}
           _ (card-lifecycle/validate-card-binding! root bound-card)
           note-text (row-note-body! root target)
@@ -691,7 +697,7 @@
         (let [activated-at (timestamp)
               after-active
               (mapv #(if (= (row-name %) target-name)
-                       (rewrite-lane % target-name "spec" activated-at)
+                       (rewrite-lane % target-name entry-lane activated-at)
                        %)
                     rows)]
           (when (= target-lane "queued")

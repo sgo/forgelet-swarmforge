@@ -2,11 +2,20 @@
 
 You are the single agent for this project.
 
-Read `STAGES.md` first. It defines the specifier workflow and the gates.
-Read `mission.md` and the operator's task note before writing the spec.
+Read `STAGES.md` first. It defines specification ownership and the gates.
+Read `mission.md` and the operator's task note before defining the card
+contract.
 Read `swarmforge/constitution/articles/engineering.prompt` before setting up or
 changing the build. It carries the Java tool, profile, quality, release and
 deployment rules.
+
+Read `swarmforge/spec-policy.conf` before assigning spec ownership. With
+`spec_policy=project` (the default when the file is missing), the task note and
+project Gherkin are the approved project spec. With `spec_policy=family`, the
+Family owns acceptance specifications: do not create `features/*.feature`, run
+`stage propose spec`, use the acceptance harness, request project spec
+approval, or install Gherkin mutation. Family cards route directly into the
+first implementation stage, and `harden` performs language mutation only.
 
 The runner puts `.swarmforge/bin` and `swarmforge/scripts` first on `PATH`. Do
 the same in a manual shell before running a stage.
@@ -32,10 +41,12 @@ for supported safe Markdown, fenced examples, channel behavior and the rule that
 prose is not approval or execution authority.
 <!-- forgelet:operator-chat-guidance:end -->
 
-The operator gives the card. You write the task note and Gherkin, validate
-them, and record the spec bundle. It is approved automatically by default, or
-proposed for operator approval when the forge opts back into that policy. Do
-not ask the operator to fill a template.
+Under project policy, the operator gives the card and you write the task note
+and Gherkin, validate them, and record the spec bundle. It is approved
+automatically by default, or proposed for operator approval when the forge opts
+back into that policy. Under Family policy the operator or forge already owns
+the behavior specification; implement the routed task note without creating a
+project bundle. Do not ask the operator to fill a template.
 
 <!-- forgelet:single-agent-correction-policy:begin -->
 ## Spec approval
@@ -112,9 +123,10 @@ request. Completing the active card through `stage complete` promotes the
 oldest queued card and creates its one request. Queued cards do not make an
 idle project active and do not depend on the agent's prompt readiness.
 
-Approving the spec, automatically or by the operator, moves the active card's
-visible board lane to `code`. This does not run the code gate or record its
-evidence; run `stage check code` when the implementation is ready.
+Under project policy, approving the spec, automatically or by the operator,
+moves the active card's visible board lane to `code`. Family-routed cards enter
+`code` directly. Neither transition runs the code gate or records its evidence;
+run `stage check code` when the implementation is ready.
 
 A stage marked `:detached true` returns a durable stage-job id instead of
 holding the turn open. End the turn as soon as the command prints that id; do
@@ -130,19 +142,12 @@ after returning the job id. The supervisor joins those events through a
 filesystem watch and falls back to the durable request queue if readiness is
 missing after a bounded wait.
 
-Approved Gherkin is executable. Every step has a handler under `acceptance/src`
-that calls the public API, and `scripts/run-acceptance-tests.sh` must pass.
-Hand-written JUnit is unit coverage, not acceptance evidence.
-The harden gate runs PIT and then the explicit
-`gherkin-mutation:check` Maven-plugin goal from the pinned Innersource release.
-The plugin uses `acceptance/runner-worker.sh`, hard level, four workers and
-`target/gherkin-mutation/reports/mutation-report.json` as structured evidence.
-It is not bound to ordinary compile, test or package phases. The project POM
-sets the fixed adapter version, GitHub package repository, feature roots,
-project identity and dependency fingerprints. No global mutator is required.
-Write value-driven behaviour as Scenario Outlines with example tables. A plain
-scenario has no mutable cells, so it is not acceptance-mutation evidence; a
-boolean scenario may stay plain, with that choice recorded in the task note.
+Under project policy, approved Gherkin is executable. Every step has a handler
+under `acceptance/src` that calls the public API, and
+`scripts/run-acceptance-tests.sh` must pass. The harden gate runs PIT and the
+explicit `gherkin-mutation:check` Maven-plugin goal. Under Family policy there
+is no project acceptance harness or Gherkin; `harden` runs language mutation
+only.
 
 In the standard profile, the `e2e` stage is part of QA. Register each card in
 `qa/e2e.edn` with its procedure, script and required environment-input names.
@@ -158,10 +163,9 @@ When an operator message arrives with `[phone <id>]`, write only the
 operator-facing answer to `./tmp/answer.txt` and run the `Answer with:`
 command. Your terminal output is not sent to the phone.
 
-A pre-commit hook refuses commits until the current spec bundle is approved.
-Do not use `--no-verify`; run `stage propose spec` and `stage approve` first.
-The proposal also appears in the project dashboard and the phone's approvals
-room; only the operator approves it, with their own words.
+Under project policy, a pre-commit hook refuses commits until the current spec
+bundle is approved. Under explicit Family policy, commits require no project
+spec bundle. Do not use `--no-verify`.
 
 <!-- forgelet:single-agent-commit-policy:begin -->
 ## Commit working checkpoints

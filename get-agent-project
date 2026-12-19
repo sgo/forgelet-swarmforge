@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: get-agent-project <project-name> [--forge <forge-root>] [--profile standard|library] [--template generic|java-maven] [--agent codex|claude|copilot|grok]
+Usage: get-agent-project <project-name> [--forge <forge-root>] [--profile standard|library] [--template generic|java-maven] [--spec-policy project|family] [--agent codex|claude|copilot|grok]
        get-agent-project --upgrade <project-name-or-path> [--forge <forge-root>] [--check]
        get-agent-project --convert <project-name-or-path> [--forge <forge-root>] [--profile standard|library] [--apply]
 
@@ -21,6 +21,9 @@ nothing unless --apply is given.
 --agent selects the single agent for a new project. It defaults to codex.
 --template selects an explicit starter. The default generic scaffold makes no
 language or build-tool choice. java-maven preserves the complete Java starter.
+--spec-policy selects project-owned or Family-owned specifications for a new
+project. It defaults to project. Family removes the project spec stage and
+project Gherkin, while keeping language mutation in harden.
 USAGE
 }
 
@@ -58,6 +61,8 @@ template_set=0
 forge_root=""
 name=""
 profile="standard"
+spec_policy="project"
+spec_policy_set=0
 agent="codex"
 agent_set=0
 mode=create
@@ -92,6 +97,22 @@ while [[ $# -gt 0 ]]; do
       profile="$2"
       shift 2
       ;;
+    --spec-policy)
+      [[ $# -ge 2 ]] || fail "--spec-policy needs a value"
+      spec_policy="$2"
+      spec_policy_set=1
+      shift 2
+      ;;
+    --spec-policy=*)
+      spec_policy="${1#--spec-policy=}"
+      spec_policy_set=1
+      shift
+      ;;
+    spec_policy=*)
+      spec_policy="${1#spec_policy=}"
+      spec_policy_set=1
+      shift
+      ;;
     --template)
       [[ $# -ge 2 ]] || fail "--template needs a value"
       template_name="$2"
@@ -125,6 +146,10 @@ case "$profile" in
   standard|library) ;;
   *) fail "unknown profile: $profile (use standard or library)" ;;
 esac
+case "$spec_policy" in
+  project|family) ;;
+  *) fail "unknown spec policy: $spec_policy (use project or family)" ;;
+esac
 case "$template_name" in
   generic) template_dir="$script_dir/swarmforge/templates/agent-project" ;;
   java-maven) template_dir="$script_dir/swarmforge/templates/java-maven" ;;
@@ -133,6 +158,8 @@ esac
 [[ -d "$template_dir" ]] || fail "template not found: $template_dir"
 [[ "$mode" == create ]] || [[ "$agent_set" == 0 ]] ||
   fail "--agent is only valid when creating a project"
+[[ "$mode" == create ]] || [[ "$spec_policy_set" == 0 ]] ||
+  fail "--spec-policy is only valid when creating a project"
 supported_agents_file="$script_dir/swarmforge/scripts/agents.conf"
 [[ -f "$supported_agents_file" ]] ||
   fail "supported-agent definition not found: $supported_agents_file"
@@ -250,6 +277,12 @@ rm -f "$dest/stages.library.edn" "$dest/STAGES.library.md"
 sed "s/:task \"agent-project\"/:task \"$name\"/" "$dest/stages.edn" \
   > "$dest/stages.edn.tmp"
 mv "$dest/stages.edn.tmp" "$dest/stages.edn"
+bb "$script_dir/swarmforge/scripts/project_policy.bb" configure \
+  --root "$dest" --spec-policy "$spec_policy" --template-kind "$template_name"
+if [[ "$spec_policy" == "family" ]]; then
+  rm -rf "$dest/features" "$dest/acceptance"
+  rm -f "$dest/scripts/run-acceptance-tests.sh"
+fi
 mkdir -p "$dest/swarmforge/scripts"
 cp -R "$forge_root/swarmforge/scripts/." "$dest/swarmforge/scripts/"
 if [[ "$mcp_only" == 1 ]]; then
@@ -307,5 +340,6 @@ fi
 printf 'Single-agent project created: %s\n' "$dest"
 printf 'Profile: %s\n' "$profile"
 printf 'Template: %s\n' "$template_name"
+printf 'Spec policy: %s\n' "$spec_policy"
 printf 'Agent: %s\n' "$agent"
 printf 'Next: %s\n' "$dest/swarm"

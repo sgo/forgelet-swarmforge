@@ -1,13 +1,21 @@
 # Stages — library profile
 
-This is a library project. Its Gherkin describes the public API's behaviour;
-there is no separate operator-facing QA gate, so those scenarios are executed
-by the explicit **verify** stage. This is a deliberate profile, not an `n/a`
-that hides a skipped gate.
+This is a library project. There is no separate operator-facing QA gate, so
+public-API verification runs in the explicit **verify** stage. This is a
+deliberate profile, not an `n/a` that hides a skipped gate.
 
 The shared engineering rules are in
 `swarmforge/constitution/articles/engineering.prompt`; read them before setting
 up or changing the build.
+
+`swarmforge/spec-policy.conf` is authoritative. Missing policy means
+`spec_policy=project`: the project owns a `spec` stage, its Gherkin, the
+acceptance harness, and Gherkin mutation. With `spec_policy=family`, the Family
+owns acceptance specifications and this checkout has no `spec` stage,
+`features/*.feature`, `acceptance/` harness, spec approval request, or Gherkin
+mutation. Routed cards start in `code`; `verify` runs language checks only, and
+`harden` runs language mutation only. The project-spec workflow below applies
+only to `project` policy.
 
 The project tools live in `.swarmforge/bin`. Before running a gate manually:
 
@@ -68,7 +76,7 @@ The template assumes a Maven reactor with an `architecture` module and the
 acceptance script under `scripts/`. Adjust the commands and evidence paths to
 the library before the first `stage check`.
 
-## Specifier workflow
+## Project-spec workflow
 
 The operator gives a card or chat request with the observed problem. You are
 the specifier: read `mission.md` and the public API, then write
@@ -120,18 +128,21 @@ the task note.
 - **code**: `mvn -Pwith-unit-tests verify`.
 - **clean**: CRAP at or below 6 and DRY deltas against the task's base commit.
 - **architect**: invariant tests plus `ARCHITECTURE.md`; refactoring only.
-- **harden**: PIT with XML output, acceptance preparation, then the explicit
-  `gherkin-mutation:check` Maven goal. A PIT survivor on a touched line blocks
-  unless the project records why it is equivalent; a Gherkin survivor or error
-  blocks.
+- **harden** (project policy): PIT with XML output, acceptance preparation,
+  then the explicit `gherkin-mutation:check` Maven goal. A PIT survivor on a
+  touched line blocks unless the project records why it is equivalent; a
+  Gherkin survivor or error blocks.
+- **harden** (Family policy): PIT with XML output only.
 - **clean-final**: the same clean check on the hardened tree.
-- **verify**: property tests and the Gherkin acceptance suite.
+- **verify** (project policy): property tests and the Gherkin acceptance suite.
   `scripts/run-acceptance-tests.sh` parses every feature and dispatches every
   step to a handler under `acceptance/src`; the handlers call the public API.
   A missing handler, an ambiguous handler, or a failed assertion fails the
   gate. If the library publishes an API, also add the compatibility check
   (for example japicmp or revapi) to this stage, so a binary or source
   incompatibility cannot pass unnoticed.
+- **verify** (Family policy): property and compatibility tests only; no project
+  Gherkin acceptance command is configured.
 - **docs**: required for every card. Update `README.md`, `docs/manual.md` and
   `ARCHITECTURE.md` where their audiences require it. `docs/manual-contract.edn`
   links each document section to the public APIs it explains and to executable

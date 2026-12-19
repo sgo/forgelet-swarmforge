@@ -148,7 +148,9 @@
     (str/includes? message "No :stages") "STAGE_CONFIG_INVALID"
     (or (str/includes? message "required deploy stage")
         (str/includes? message "must not be optional")
-        (str/includes? message "Invalid spec approval mode")) "STAGE_CONFIG_INVALID"
+        (str/includes? message "Invalid spec approval mode")
+        (str/includes? message "Invalid spec-policy")
+        (str/includes? message "Family-spec")) "STAGE_CONFIG_INVALID"
     (str/includes? message "Unknown stage:") "STAGE_UNKNOWN"
     (str/includes? message "is blocked by:") "STAGE_BLOCKED"
     (str/includes? message "More than one active card") "STAGE_ACTIVE_CARD_AMBIGUOUS"
@@ -368,10 +370,30 @@
 
 (defn load-config [root]
   (let [file (stages-file root)
-        config (read-edn file)]
+        config (read-edn file)
+        policy (try
+                 (project-policy/read-policy root)
+                 (catch Exception error
+                   (exit! 1 (or (ex-message error)
+                                "Invalid spec-policy configuration"))))
+        family? (= :family policy)
+        spec? (some #(when (= "spec" (:name %)) %) (:stages config))
+        gherkin-command?
+        (fn [run]
+          (let [parts (if (string? run) [run] run)]
+            (some #(str/includes? (str %) "gherkin-mutation") parts)))]
     (when-not (seq (:stages config))
       (exit! 1 (str "No :stages in " file)))
-    (assoc config :file (str file))))
+    (when (and family? spec?)
+      (exit! 1 "Family-spec project stages.edn must not contain a spec stage"))
+    (when (and family?
+               (some (fn [stage]
+                       (some gherkin-command? (:runs stage)))
+                     (:stages config)))
+      (exit! 1 "Family-spec project stages.edn must not configure Gherkin mutation"))
+    (assoc config
+           :file (str file)
+           :project_spec_policy policy)))
 
 (defn state-file [root task]
   (fs/path root ".swarmforge" "stages" (str task ".edn")))
@@ -635,9 +657,10 @@
                           ": expected operator or automatic"))))))))
 
 (defn spec-approval-mode [root]
-  (if (single-agent? root)
-    (or (configured-spec-approval root) :automatic)
-    :operator))
+  (cond
+    (= :family (project-policy/read-policy root)) :family
+    (single-agent? root) (or (configured-spec-approval root) :automatic)
+    :else :operator))
 
 (defn auto-approve-correction? [root state card]
   (and (single-agent? root)
@@ -1797,6 +1820,8 @@
   Operator mode never creates approval. Automatic mode records the same
   forge-policy approval and board transition as stage propose spec."
   [root config state]
+  (when (= :family (:project_spec_policy config))
+    (exit! 1 "Family-spec projects do not have a project spec approval step"))
   (let [state (bind-active-card! root config state)
         stage (spec-stage config)
         spec (or (:spec stage) (:file stage))
@@ -1870,6 +1895,8 @@
            :created true})))))
 
 (defn propose! [root config state patterns replace?]
+  (when (= :family (:project_spec_policy config))
+    (exit! 1 "Family-spec projects do not have a project spec stage or proposal"))
   (let [files (spec-files root patterns)]
     (when (empty? files)
       (exit! 1 (str "No spec files found for " (str/join ", " patterns))))
@@ -1956,6 +1983,8 @@
             (println "The proposal is also in the project dashboard and the phone's approvals room."))))))))
 
 (defn approve! [root config state id words]
+  (when (= :family (:project_spec_policy config))
+    (exit! 1 "Family-spec projects do not approve a project spec bundle"))
   (let [proposal (get-in state [:proposals id])]
     (when-not proposal
       (exit! 1 (str "No proposal " id)))
@@ -2263,6 +2292,8 @@
     (when-let [card (:card state)]
       (println (str "card: " (:name card) " (" (:id card) ")")))
     (println (str "tree: " tree))
+    (println (str "spec policy: "
+                  (name (or (:project_spec_policy config) :project))))
     (println (str "completion: "
                   (completion-summary root config state tree fingerprints)))
     (when active-job
@@ -2319,6 +2350,8 @@
       (or (administrative-policy-bound? state)
           (required-stages-current? config state fingerprints))
       :operator_acceptance report
+      :spec_policy (name (or (:project_spec_policy config) :project))
+      :spec_required (not= :family (:project_spec_policy config))
       :spec_approval_mode (name (spec-approval-mode root))
       :spec_approved (spec-approved? root config state)
       :complete (when (and (completed-card-current? state)
@@ -2360,8 +2393,14 @@
             (println (str (name key) "=" (get value key)))))))))
 
 (defn approval-status! [root config state]
-  (if (spec-approved? root config state)
+  (cond
+    (= :family (:project_spec_policy config))
+    (println "not-required")
+
+    (spec-approved? root config state)
     (println "approved")
+
+    :else
     (do
       (println "unapproved")
       (System/exit 1))))

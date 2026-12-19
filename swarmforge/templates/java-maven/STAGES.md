@@ -7,19 +7,32 @@ The shared engineering rules are in
 `swarmforge/constitution/articles/engineering.prompt`; read them before setting
 up or changing the build.
 
+## Specification policy
+
+`swarmforge/spec-policy.conf` is authoritative. `spec_policy=project` is the
+default when the file is missing: the project owns a `spec` stage, Gherkin,
+acceptance execution, approval, and Gherkin mutation. `spec_policy=family`
+means the Family repository owns acceptance specifications: this project has
+no `spec` stage, no `features/*.feature`, no `acceptance/` harness, no project
+spec approval request, and no Gherkin mutation. Routed cards start in `code`.
+The profile and every other gate remain, but `qa`/`verify` run their language
+tests without a project acceptance suite and `harden` runs language mutation
+only. The project-spec workflow below applies only to `project` policy.
+
 The project tools live in `.swarmforge/bin`. Before running a gate manually:
 
 ```sh
 export PATH="$PWD/.swarmforge/bin:$PWD/swarmforge/scripts:$PATH"
 ```
 
-Single-agent cards enter the board through `queued` or `spec`. When no card is
-active, routing creates the approved card directly in `spec`; otherwise it is
+Project-policy cards enter the board through `queued` or `spec`; Family-policy
+cards use `queued` or `code`. When no card is active, routing creates the
+approved card directly in that initial lane; otherwise it is
 durably queued in creation-time/task-id order and no dashboard request is
 created. `stage complete` is the only promotion boundary: after every required
 gate is current it completes the active card, promotes the oldest queued card
-to `spec`, and creates that card's request. An empty queue records project
-idleness instead. `queued` is a board state, not a gate.
+to the initial lane, and creates that card's request. An empty queue records
+project idleness instead. `queued` is a board state, not a gate.
 
 Every new or next-touched task report carries `## Verification` and
 `## Operator acceptance`. Verification contains automated gate counts and
@@ -46,9 +59,9 @@ separate operator acceptance action and is not attempted automatically.
 Its consumed proposal record keeps the original proposed `lane` and the actual
 `created-lane` separately, so a queued placement is visible in the audit trail.
 
-An operator or automatic spec approval moves the active card from `spec` to
-`code`. That is visibility only: it records the approved spec evidence but
-does not run or complete the code gate. The code stage stays todo until
+Under project policy, operator or automatic spec approval moves the active card
+from `spec` to `code`. Family cards enter `code` without that request. Neither
+transition runs or completes the code gate; it stays todo until
 `stage check code` succeeds.
 
 ## Vertical slices
@@ -100,7 +113,7 @@ invalidate a stage that has passed. Before deployment, commit and push the final
 reviewed tree.
 <!-- forgelet:single-agent-commit-policy:end -->
 
-## Specifier workflow
+## Project-spec workflow
 
 The operator gives a card or chat request with the observed problem. You are
 the specifier: read `mission.md` and the code, then write `tasks/<name>.md`
@@ -124,8 +137,9 @@ A bootstrap feature is waived only by naming it, with a reason, in
 `acceptance/waived-features.txt`. The runner prints the waiver, so a skipped
 feature is visible in the gate log rather than silently ignored.
 
-`harden` runs PIT and then the explicit `gherkin-mutation:check` Maven-plugin
-goal from the pinned Innersource release. The plugin uses the persistent
+Under project policy, `harden` runs PIT and then the explicit
+`gherkin-mutation:check` Maven-plugin goal from the pinned Innersource release.
+The plugin uses the persistent
 `acceptance/runner-worker.sh` boundary and writes structured evidence to
 `target/gherkin-mutation/reports/mutation-report.json`. A survivor or an
 infrastructure error fails the gate. The plugin mutates copies, so it never
@@ -154,10 +168,12 @@ the task note.
   base commit.
 - **architect**: green invariants plus `ARCHITECTURE.md`, which states what was
   restructured and why. This is refactoring, not a behaviour change.
-- **harden**: PIT with XML output, acceptance preparation, then the explicit
-  `gherkin-mutation:check` Maven goal. A PIT survivor on a touched line blocks
-  unless the project records why it is equivalent; a Gherkin survivor or error
-  blocks.
+- **harden** (project policy): PIT with XML output, acceptance preparation,
+  then the explicit `gherkin-mutation:check` Maven goal. A PIT survivor on a
+  touched line blocks unless the project records why it is equivalent; a
+  Gherkin survivor or error blocks.
+- **harden** (Family policy): PIT with XML output only. Language mutation stays
+  required; no project acceptance or Gherkin mutation command is configured.
 - **clean-final**: the same clean check on the hardened tree.
 - **qa**: property tests first, then the acceptance suite.
   `scripts/run-acceptance-tests.sh` parses every feature and dispatches every

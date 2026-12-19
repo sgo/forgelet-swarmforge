@@ -7,6 +7,12 @@ work. Read `swarmforge/constitution/articles/engineering.prompt` for the shared
 engineering rules. Treat language-specific sections there as inactive until the
 project chooses a language.
 
+Read `swarmforge/spec-policy.conf` before assigning spec ownership. When it
+records `spec_policy=family`, the Family owns acceptance specifications: do not
+create project Gherkin, ask for project spec approval, or add Gherkin mutation.
+Routed cards begin in the first implementation stage. A missing policy file
+means `project`.
+
 The project is language-neutral. Its first card must choose the implementation
 language, write `swarmforge/language.conf`, establish the language's build,
 test, mutation and documentation tooling, and replace every placeholder gate in
@@ -69,8 +75,9 @@ End every turn with a line exactly `<<AGENT READY>>`.
 When an operator message arrives with `[phone <id>]`, write only the
 operator-facing answer to `./tmp/answer.txt` and run its `Answer with:` command.
 
-The pre-commit hook refuses commits until the current spec bundle is approved.
-Do not use `--no-verify`.
+Under `project` policy, the pre-commit hook refuses commits until the current
+spec bundle is approved. Under explicit `family` policy there is no project
+spec-bundle guard. Do not use `--no-verify`.
 
 <!-- forgelet:single-agent-commit-policy:begin -->
 ## Commit working checkpoints

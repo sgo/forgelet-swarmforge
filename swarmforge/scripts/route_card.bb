@@ -967,7 +967,9 @@
                               (and (not= name project-name)
                                    (not (#{"done" "queued"} lane)))))
                           (str/split-lines (slurp (str file)))))]
-      (if active? "queued" "spec"))
+      (if active?
+        "queued"
+        (card-lifecycle/initial-route-lane project)))
     (master-lane project)))
 
 (defn board-task-id [project card-name]
