@@ -89,10 +89,61 @@ runtime, or use `/Users/sgo` defaults as test inputs.
 
 ## Verification
 
-Record the exact persisted policy and stage graph; missing-policy compatibility;
-family-mode routing, completion and guarded-commit evidence; language-only
-mutation behavior; upgrade non-migration evidence; documentation review; and
-the isolated fixture used to prove the full lifecycle.
+Implementation and disposable-project evidence is in
+`test/swarmforge/project_policy_test.clj`.
+
+- New projects persist `swarmforge/spec-policy.conf` as:
+
+  ```text
+  # Forgelet project specification policy.
+  spec_policy=project
+  ```
+
+  or the same file with `spec_policy=family`. Omitted creation resolves to
+  `project`; existing projects with no file still resolve to `project`.
+- The Family standard graph is
+  `code -> clean -> architect -> harden -> clean-final -> qa -> e2e -> docs -> deploy -> release?`.
+  The Family library graph replaces `qa` and `e2e` with `verify`. Neither has
+  `spec` or any feature input. Java `harden` contains only
+  `mvn -Pwith-mutation-tests -DoutputFormats=XML,HTML verify` with evidence
+  `target/pit-reports/mutations.xml`; it contains no Gherkin command or
+  evidence. The generic starter retains its fail-closed placeholders, with no
+  spec stage, `features/` directory, or Gherkin mutation configuration.
+- Missing policy retains the `spec` stage, project spec approval, and the
+  Gherkin mutation runs and evidence in `harden`. An unapproved commit is
+  refused even when an environment value says `family`; after spec approval
+  the same guarded commit passes. Removing the policy before an ordinary
+  upgrade leaves it absent and leaves the stage graph unchanged.
+- Malformed and unsupported values fail closed in creation, the stage engine,
+  upgrade, and the pre-commit guard. The guard refuses malformed policy even
+  when a fake helper reports approval, and refuses a working-tree change from
+  project to Family because Family policy is not recorded at `HEAD`.
+- The Family fixture routes a card through `route_card.sh` directly into
+  `code`, reports `approval-status` as `not-required`, refuses
+  `stage propose spec`, queues a second card, and promotes it to `code` after
+  completion. The first guarded commit succeeds with a deliberately rejecting
+  stage helper and conflicting agent-supplied environment value. Every
+  required stage passes with fake executables; `harden` invokes only the
+  language mutation command and never Gherkin mutation. `stage complete`
+  records no `spec` stage or required `spec` stage and moves the card to
+  `done`. A subsequent ordinary upgrade preserves the policy file and exact
+  `stages.edn`.
+- The isolated lifecycle uses only `/tmp/sf-project-policy.*`, temporary
+  `HOME`, XDG and `CODEX_HOME`, disposable forge/project Git repositories,
+  fake `mvn`/CRAP/DRY executables and a loopback-only fake snapshot coordinate.
+  No live forge, Host, stage runtime, MCP configuration, board or project
+  checkout is read or changed.
+- Documentation review updated `README.md`, `docs/manual.md`, and the generic
+  and Java/Maven `AGENTS.md`, `STAGES.md`, `STAGES.library.md` and `README.md`
+  templates so project and Family ownership, routing, commits and mutation are
+  described separately.
+- `bb coverage:discover` resolved 41 Babashka namespaces including
+  `project-policy`.
+- `bb test` passed 614 tests with 5,788 assertions, 21 Playwright tests and the
+  bounded-projection E2E.
+- `bb crap` passed 24 coverage tests with 132 assertions and instrumented all
+  41 Babashka namespaces, including `project-policy`, writing
+  `target/coverage/lcov.info`.
 
 ## Operator acceptance
 
