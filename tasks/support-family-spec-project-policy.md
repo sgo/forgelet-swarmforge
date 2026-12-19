@@ -147,5 +147,4 @@ Implementation and disposable-project evidence is in
 
 ## Operator acceptance
 
-None for the shared-layer contract; app creation and installed-app acceptance
-belong to the dependent Host and app cards.
+None.
