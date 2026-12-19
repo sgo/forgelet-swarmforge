@@ -314,9 +314,11 @@ attached tmux window is named for the project, with automatic renaming disabled,
 so its status line reads
 `swarmforg0:<project>` rather than `swarmforg0:codex`.
 
-The tmux pane runs a persistent launcher shell around each agent child. If the
-child exits unexpectedly after initial readiness, the shell remains to record
-only bounded process and exit facts, while the runner restarts the child with
+The tmux pane runs a persistent foreground launcher process around each agent
+child. The child inherits the pane's stdin, stdout and stderr instead of being
+backgrounded or reopening `/dev/tty`, so current terminal UIs see the concrete
+tmux pty. The launcher records only bounded process and exit facts, then keeps
+the pane available after the child exits. The runner restarts the child with
 capped backoff. Request identities and delivery records are preserved, so a
 queued request is delivered once and an already-submitted request is not
 replayed. A Claude `login-required` state is held instead of becoming a restart

@@ -1523,3 +1523,85 @@
       (finally
         (stop-recovery-project! project)
         (fs/delete-tree forge)))))
+
+(deftest foreground-launcher-inherits-the-tmux-terminal-and-keeps-the-pane
+  ;; The pre-fix launcher ran the child in the background with stdin reopened
+  ;; from /dev/tty. `tty` reports that special path in the old shape and the
+  ;; probe exits 101, matching Codex's crossterm failure. An inherited
+  ;; foreground terminal reports its concrete pty instead.
+  (let [{:keys [forge project]} (recovery-project)
+        state-dir (fs/path project ".swarmforge")
+        socket (fs/path state-dir "foreground-probe.sock")
+        env-loader (fs/path state-dir "foreground-env-loader.sh")
+        launcher (fs/path repo-root "swarmforge" "scripts"
+                          "agent-session-launcher.sh")
+        script (fake-agent-script!
+                project
+                (str "terminal=\"$(tty)\"\n"
+                     "printf '%s\\n' \"$terminal\" > .swarmforge/probe-terminal\n"
+                     "printf '%s\\n' \"$$\" > .swarmforge/probe-pid\n"
+                     "if [ \"$terminal\" = \"/dev/tty\" ]; then\n"
+                     "  printf 'crossterm reader source not set\\n' >&2\n"
+                     "  exit 101\n"
+                     "fi\n"
+                     "printf '<<AGENT READY>>\\n'\n"
+                     "while IFS= read -r line; do\n"
+                     "  printf '<<AGENT READY>>\\n'\n"
+                     "done\n"))
+        generation "foreground-generation"
+        terminal-file (fs/path state-dir "probe-terminal")
+        child-pid-file (fs/path state-dir "probe-pid")
+        process-file (fs/path state-dir "agent-process.edn")
+        exit-file (fs/path state-dir "agent-exit.edn")
+        _ (write-file env-loader
+                      (str "#!/usr/bin/env bash\n"
+                           "set -euo pipefail\n"
+                           "exec bash -c \"$1\"\n"))
+        start-command
+        (str "export TERM=xterm-256color; exec bash "
+             (agent-runner/sq (str launcher)) " "
+             (agent-runner/sq (str env-loader)) " "
+             (agent-runner/sq (str "bash " script)) " "
+             (agent-runner/sq generation) " "
+             (agent-runner/sq (str state-dir)))
+        started (sh/sh "tmux" "-S" (str socket)
+                       "new-session" "-d" "-s" "foreground-probe"
+                       "-c" (str project) start-command)]
+    (try
+      (is (zero? (:exit started)) (:err started))
+      (is (wait-until
+           #(every? fs/regular-file?
+                    [terminal-file child-pid-file process-file])
+           3000))
+      (let [terminal (str/trim (slurp (str terminal-file)))
+            child-pid (parse-long (str/trim (slurp (str child-pid-file))))
+            process (edn/read-string (slurp (str process-file)))]
+        (is (str/starts-with? terminal "/dev/"))
+        (is (not= "/dev/tty" terminal)
+            "the child received the pane's inherited terminal file")
+        (is (= agent-runner/process-schema (:schema process)))
+        (is (= generation (:generation process)))
+        (is (= child-pid (:pid process)))
+        (is (= (stage-jobs/process-start-identity child-pid)
+               (:start_identity process)))
+        (is (= :running (:state process)))
+        (is (str/includes?
+             (:out (sh/sh "tmux" "-S" (str socket)
+                          "capture-pane" "-p" "-t" "foreground-probe:0.0"))
+             "<<AGENT READY>>"))
+        (is (zero? (:exit (sh/sh "kill" "-TERM" (str child-pid)))))
+        (is (wait-until #(fs/regular-file? exit-file) 3000))
+        (let [exit (edn/read-string (slurp (str exit-file)))]
+          (is (= agent-runner/exit-schema (:schema exit)))
+          (is (= generation (:generation exit)))
+          (is (= child-pid (:pid exit)))
+          (is (integer? (:exit_status exit)))
+          (is (not (zero? (:exit_status exit)))))
+        (is (zero? (:exit
+                    (sh/sh "tmux" "-S" (str socket)
+                           "has-session" "-t" "foreground-probe")))
+            "the persistent pane remains after the TUI child exits")
+        (is (fs/regular-file? process-file)))
+      (finally
+        (sh/sh "tmux" "-S" (str socket) "kill-server")
+        (fs/delete-tree forge)))))
