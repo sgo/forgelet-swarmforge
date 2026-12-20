@@ -86,13 +86,71 @@ operator step.
 
 ## Verification
 
-Record migration-command and policy validation, exact stage graphs,
-preservation checks, guarded-commit behavior, refusal cases, upgrade
-non-migration and the disposable fixture result.
+The migration contract and disposable fixtures are covered in
+`test/swarmforge/project_policy_test.clj`.
+
+- The public operation is
+  `get-agent-project --migrate-spec-policy family <project> [--forge <forge-root>]`
+  (the `--migrate-spec-policy=family` spelling is also accepted). It accepts
+  only the fixed `family` target and rejects `--template`, `--profile`,
+  `--agent`, `--spec-policy`, `--check`, `--apply`, arbitrary helper options
+  and targets outside the forge's direct `projects/` children.
+- Migration accepts a committed, clean source tree with either an absent policy
+  file or explicit `spec_policy=project`, and refuses already-Family projects.
+  It records full `HEAD` commit/tree identity, the source policy state/blob,
+  both source/target stage blobs, detected template state, selected language
+  and timestamp.
+- Its complete write set is:
+  - tracked and staged: `stages.edn`, `swarmforge/spec-policy.conf`;
+  - local owner-only mode-0600 state:
+    `.swarmforge/spec-policy-migration.conf`;
+  - managed local guard: `.git/hooks/pre-commit`.
+- Generic placeholder graphs retain their existing implementation commands and
+  fail-closed behavior while removing only `spec`, feature inputs, acceptance
+  commands/evidence and Gherkin mutation. No `language.conf` or implementation
+  command is invented.
+- Standard Family migration records the graph
+  `code -> clean -> architect -> harden -> clean-final -> qa -> e2e -> docs -> deploy -> release?`;
+  library uses `verify` instead of `qa` and `e2e`. Java/Maven `harden` retains
+  only `mvn -Pwith-mutation-tests -DoutputFormats=XML,HTML verify` with
+  `target/pit-reports/mutations.xml`, while `qa`/`verify` retain language tests
+  and omit project acceptance. No stage references `gherkin-mutation`.
+- Before/after assertions prove byte identity for mission, language
+  configuration, POM, source, task history, historical features, acceptance
+  harness/scripts, and unrelated configuration. The project `:task` name and
+  profile remain unchanged.
+- The prepared commit stages exactly the two tracked files. The ordinary
+  pre-commit hook accepts it without `--no-verify` only while the record's
+  source commit/tree, staged Git blobs, file modes and exact two-path status
+  match. A rejecting stage helper and conflicting agent environment value do
+  not affect that authorization.
+- Refusal coverage passes for dirty/untracked work, active cards, queued cards,
+  malformed/unsupported source policy, missing/duplicate `spec`, missing or
+  duplicate `harden`, generic duplicate stages, conflicting Python/Maven
+  template evidence, unsupported migration targets, manual equivalent edits,
+  partial conversion, extra staged files, stale source commits and environment
+  overrides. Refusals leave the policy, stage graph and migration record
+  untouched.
+- The migration command installs the canonical hook over an intentionally
+  obsolete refusing hook. After the migration commit, ordinary `--upgrade`
+  preserves the Family policy file and exact stage graph. Earlier compatibility
+  fixtures also prove that absent policy remains project and ordinary upgrades
+  never introduce a policy file.
+- Documentation review updated `README.md`, `docs/manual.md`, and both generic
+  and Java/Maven `AGENTS.md`, `README.md`, `STAGES.md` and `STAGES.library.md`
+  templates with the explicit migration path and non-migration behavior.
+- All fixtures use `/tmp/sf-project-policy.*`, temporary HOME/XDG/CODEX
+  directories, disposable Git repositories, and fake executables. No real
+  Host, stage runtime, board, MCP configuration, project runtime or live
+  `forgelet-acceptance` checkout is read or changed.
+- `bb coverage:discover` resolved 42 Babashka namespaces including
+  `migrate-spec-policy`.
+- `bb test` passed 618 tests with 5,897 assertions, 21 Playwright tests and the
+  bounded-projection E2E.
+- `bb crap` passed 24 coverage tests with 132 assertions and instrumented all
+  42 Babashka namespaces, including `migrate-spec-policy`, writing
+  `target/coverage/lcov.info`.
 
 ## Operator acceptance
 
-After the migration path is released, convert `forgelet-acceptance`, confirm
-it remains present and clean with its mission intact, and confirm its stage
-graph has no spec stage or Gherkin mutation while language mutation remains
-available once Java/Maven is selected.
+- owner: operator | environment: released active forge with idle forgelet-acceptance | checks: run explicit migration, confirm checkout remains clean and mission intact, and verify no spec or Gherkin stage remains | status: pending
