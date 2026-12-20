@@ -16,6 +16,9 @@ Family owns acceptance specifications: do not create `features/*.feature`, run
 `stage propose spec`, use the acceptance harness, request project spec
 approval, or install Gherkin mutation. Family cards route directly into the
 first implementation stage, and `harden` performs language mutation only.
+Converting an existing project requires the explicit
+`get-agent-project --migrate-spec-policy family` operation; do not hand-edit
+the policy or stage graph.
 
 The runner puts `.swarmforge/bin` and `swarmforge/scripts` first on `PATH`. Do
 the same in a manual shell before running a stage.

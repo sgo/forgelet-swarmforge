@@ -82,6 +82,8 @@ leaves acceptance specifications with the Family repository. Family-routed
 cards enter `code`, commits require no project spec bundle, `qa`/`verify` run
 language checks without Gherkin, and `harden` retains PIT language mutation
 without Gherkin mutation. A missing policy file means `project`.
+Existing idle projects convert only through
+`get-agent-project --migrate-spec-policy family`.
 
 ## Acceptance
 

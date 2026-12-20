@@ -121,6 +121,33 @@ project policy; missing or malformed policy files still require an approved
 project spec bundle or fail closed. Ordinary upgrades preserve an existing
 policy and stage graph and never infer `family`.
 
+Existing idle projects convert through a dedicated transaction, never through
+`--upgrade`, `--convert`, or a hand-edited policy:
+
+```sh
+get-agent-project --migrate-spec-policy family <project> [--forge <forge-root>]
+```
+
+Only the fixed `family` target is accepted. The command requires a clean Git
+worktree at a committed HEAD, no active or queued cards, a valid `project` or
+absent source policy, and a unique, required `spec`/`harden` stage graph. It
+preserves the project name, mission, selected language, source, tasks,
+historical features, Git history, and unrelated configuration. Generic
+placeholders stay placeholders; a selected Java/Maven path keeps language
+mutation while removing project Gherkin from `harden` and the acceptance
+commands from `qa`/`verify`.
+
+The migration stages exactly `stages.edn` and
+`swarmforge/spec-policy.conf`, replaces the managed
+`.git/hooks/pre-commit` with the canonical guard, and records mode-0600
+provenance in `.swarmforge/spec-policy-migration.conf`, bound to the source
+commit/tree and both target Git blobs. Those two tracked files, the hook, and
+the provenance record are its complete write set. The guard accepts the
+migration commit without
+`--no-verify` only when the staged set and blobs exactly match that record.
+Manual edits, partial staging, extra staged files, stale source commits, and
+agent-supplied environment values remain refused.
+
 Generic creation contains no `swarmforge/language.conf`, POM, Gradle files,
 Java acceptance source, snapshot installer or release configuration. Its
 non-spec stages invoke `scripts/stage-placeholder.sh`, which exits nonzero with

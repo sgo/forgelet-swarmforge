@@ -284,6 +284,25 @@ The composer accepts only `project` or `family`; it does not accept stage
 commands or a custom stage list. Existing projects without the file keep the
 project policy, and upgrades do not migrate them.
 
+An existing idle, clean project can opt in through the separate migration
+transaction:
+
+```sh
+./get-agent-project --migrate-spec-policy family <project> --forge <forge-root>
+```
+
+The command accepts only the fixed `family` target. It refuses dirty worktrees,
+active or queued cards, malformed policies, ambiguous stage graphs, and
+conflicting template evidence. It preserves the mission, language, source,
+tasks, historical features, and unrelated files, stages only `stages.edn` and
+`swarmforge/spec-policy.conf`, installs the current managed
+`.git/hooks/pre-commit`, and writes mode-0600 provenance to
+`.swarmforge/spec-policy-migration.conf`, bound to the reviewed source commit
+and both target blobs. These are its only writes. The ordinary pre-commit hook
+accepts that commit without
+`--no-verify` only while the staged tree matches the canonical migration.
+Ordinary `--upgrade` and project open operations never invoke it.
+
 The complete Java/Maven scaffold remains available explicitly:
 
 ```sh

@@ -6,6 +6,7 @@ usage() {
 Usage: get-agent-project <project-name> [--forge <forge-root>] [--profile standard|library] [--template generic|java-maven] [--spec-policy project|family] [--agent codex|claude|copilot|grok]
        get-agent-project --upgrade <project-name-or-path> [--forge <forge-root>] [--check]
        get-agent-project --convert <project-name-or-path> [--forge <forge-root>] [--profile standard|library] [--apply]
+       get-agent-project --migrate-spec-policy family <project-name-or-path> [--forge <forge-root>]
 
 Compose a single-agent project into an existing forge. The forge root defaults
 to the current directory when it has projects/ and swarmforge/scripts/.
@@ -17,6 +18,12 @@ nothing.
 
 --convert plans a six-pack project's conversion to one agent. It changes
 nothing unless --apply is given.
+
+--migrate-spec-policy family explicitly converts one idle, clean existing
+project from project-owned specs to Family-owned specs. It stages only
+stages.edn and swarmforge/spec-policy.conf and records bounded provenance for
+the guarded migration commit. Local writes are limited to
+.swarmforge/spec-policy-migration.conf and the managed .git/hooks/pre-commit.
 
 --agent selects the single agent for a new project. It defaults to codex.
 --template selects an explicit starter. The default generic scaffold makes no
@@ -61,22 +68,39 @@ template_set=0
 forge_root=""
 name=""
 profile="standard"
+profile_set=0
 spec_policy="project"
 spec_policy_set=0
 agent="codex"
 agent_set=0
 mode=create
+migration_target=""
 check_only=0
 apply=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --upgrade)
+      [[ "$mode" == create ]] || fail "choose only one project operation"
       mode=upgrade
       shift
       ;;
     --convert)
+      [[ "$mode" == create ]] || fail "choose only one project operation"
       mode=convert
+      shift
+      ;;
+    --migrate-spec-policy)
+      [[ "$mode" == create ]] || fail "choose only one project operation"
+      [[ $# -ge 2 ]] || fail "--migrate-spec-policy needs a target"
+      mode=migrate
+      migration_target="$2"
+      shift 2
+      ;;
+    --migrate-spec-policy=*)
+      [[ "$mode" == create ]] || fail "choose only one project operation"
+      mode=migrate
+      migration_target="${1#--migrate-spec-policy=}"
       shift
       ;;
     --apply)
@@ -95,6 +119,7 @@ while [[ $# -gt 0 ]]; do
     --profile)
       [[ $# -ge 2 ]] || fail "--profile needs a name"
       profile="$2"
+      profile_set=1
       shift 2
       ;;
     --spec-policy)
@@ -146,6 +171,10 @@ case "$profile" in
   standard|library) ;;
   *) fail "unknown profile: $profile (use standard or library)" ;;
 esac
+case "$migration_target" in
+  ""|family) ;;
+  *) fail "unknown migration target: $migration_target (only family is supported)" ;;
+esac
 case "$spec_policy" in
   project|family) ;;
   *) fail "unknown spec policy: $spec_policy (use project or family)" ;;
@@ -160,6 +189,20 @@ esac
   fail "--agent is only valid when creating a project"
 [[ "$mode" == create ]] || [[ "$spec_policy_set" == 0 ]] ||
   fail "--spec-policy is only valid when creating a project"
+if [[ "$mode" == migrate ]]; then
+  [[ "$profile_set" == 0 ]] ||
+    fail "--profile is not accepted by --migrate-spec-policy"
+  [[ "$template_set" == 0 ]] ||
+    fail "--template is not accepted by --migrate-spec-policy"
+  [[ "$agent_set" == 0 ]] ||
+    fail "--agent is not accepted by --migrate-spec-policy"
+  [[ "$spec_policy_set" == 0 ]] ||
+    fail "--spec-policy is not accepted by --migrate-spec-policy"
+  [[ "$check_only" == 0 ]] ||
+    fail "--check is not accepted by --migrate-spec-policy"
+  [[ "$apply" == 0 ]] ||
+    fail "--apply is not accepted by --migrate-spec-policy"
+fi
 supported_agents_file="$script_dir/swarmforge/scripts/agents.conf"
 [[ -f "$supported_agents_file" ]] ||
   fail "supported-agent definition not found: $supported_agents_file"
@@ -178,6 +221,29 @@ forge_root="$(cd "$forge_root" && pwd)" || fail "forge root not found"
 
 dest="$forge_root/projects/$name"
 project_key="${name##*/}"
+
+if [[ "$mode" == migrate ]]; then
+  [[ "$migration_target" == "family" ]] ||
+    fail "--migrate-spec-policy requires the fixed family target"
+  if [[ "$name" == */* ]]; then
+    [[ -d "$name" ]] || fail "project path not found: $name"
+    [[ ! -L "$name" ]] || fail "migration target must not be a symlink"
+    dest="$(cd "$name" && pwd -P)"
+  else
+    [[ -d "$dest" ]] || fail "project not found: $dest"
+    [[ ! -L "$dest" ]] || fail "migration target must not be a symlink"
+    dest="$(cd "$dest" && pwd -P)"
+  fi
+  forge_real="$(cd "$forge_root" && pwd -P)"
+  [[ "$(dirname "$dest")" == "$forge_real/projects" ]] ||
+    fail "migration target must be a direct project of $forge_root"
+  [[ -f "$dest/.swarmforge/single-agent" ]] ||
+    fail "not a single-agent project: $dest"
+  helper="$script_dir/swarmforge/scripts/migrate_spec_policy.bb"
+  [[ -f "$helper" ]] || fail "migration helper not found: $helper"
+  exec bb "$helper" --root "$dest" --target "$migration_target"
+fi
+
 allowlist_helper="$forge_root/swarmforge/scripts/mcp_only_allowlist.bb"
 [[ -f "$allowlist_helper" ]] ||
   fail "MCP-only allowlist helper not found: $allowlist_helper"

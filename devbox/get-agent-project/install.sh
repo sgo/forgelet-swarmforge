@@ -31,9 +31,11 @@ fi
 required_files=(
   get-agent-project
   convert-pack-project
+  swarmforge/scripts/agent-pre-commit.sh
   swarmforge/scripts/agents.conf
   swarmforge/scripts/check-documentation.bb
   swarmforge/scripts/check-e2e.bb
+  swarmforge/scripts/migrate_spec_policy.bb
   swarmforge/scripts/project_policy.bb
   swarmforge/scripts/stage.bb
   swarmforge/scripts/stage_jobs.bb

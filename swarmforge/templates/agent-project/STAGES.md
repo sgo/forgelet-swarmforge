@@ -10,6 +10,9 @@ test, mutation and documentation tools, and replace the placeholder gates in
 explicit `family` policy, there is no project `spec` stage or `features/`
 directory, routed cards start at the first implementation stage, and Family
 specifications are not part of this checkout. A missing policy means `project`.
+Converting an existing project is an explicit
+`get-agent-project --migrate-spec-policy family` operation, never a hand edit
+or ordinary upgrade.
 
 Every implementation and quality stage runs `scripts/stage-placeholder.sh` and
 fails closed until replaced. A placeholder must never be treated as passing

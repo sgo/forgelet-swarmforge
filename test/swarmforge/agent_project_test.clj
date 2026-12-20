@@ -1174,6 +1174,10 @@
                 (str (fs/read-link (fs/path cache "current")))))
       (is (fs/regular-file?
            (fs/path cache "current/swarmforge/scripts/agents.conf")))
+      (is (fs/regular-file?
+           (fs/path cache "current/swarmforge/scripts/agent-pre-commit.sh")))
+      (is (fs/regular-file?
+           (fs/path cache "current/swarmforge/scripts/migrate_spec_policy.bb")))
       (is (fs/directory?
            (fs/path cache "current/swarmforge/templates/agent-project")))
       (is (fs/directory?

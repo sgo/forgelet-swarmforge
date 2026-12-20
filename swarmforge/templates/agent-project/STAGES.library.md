@@ -10,6 +10,9 @@ replace every placeholder gate before implementation.
 policy removes that stage and project Gherkin, starts routed cards at the first
 implementation stage, and leaves Family specifications outside this checkout.
 A missing policy means `project`.
+Convert an existing project with
+`get-agent-project --migrate-spec-policy family`, never through a hand edit or
+ordinary upgrade.
 
 Every implementation and quality stage runs
 `scripts/stage-placeholder.sh` and fails closed until replaced. The library

@@ -23,3 +23,5 @@ test, mutation, documentation, deployment and release gates.
 policy removes the project spec stage and project Gherkin; routed cards enter
 the first implementation stage, `harden` uses language mutation only, and the
 Family owns acceptance specifications. A missing file keeps the project policy.
+Existing idle projects convert only through
+`get-agent-project --migrate-spec-policy family`.

@@ -15,7 +15,9 @@ owns acceptance specifications and this checkout has no `spec` stage,
 `features/*.feature`, `acceptance/` harness, spec approval request, or Gherkin
 mutation. Routed cards start in `code`; `verify` runs language checks only, and
 `harden` runs language mutation only. The project-spec workflow below applies
-only to `project` policy.
+only to `project` policy. Convert an existing project with
+`get-agent-project --migrate-spec-policy family`, never through a hand edit or
+ordinary upgrade.
 
 The project tools live in `.swarmforge/bin`. Before running a gate manually:
 

@@ -18,6 +18,9 @@ spec approval request, and no Gherkin mutation. Routed cards start in `code`.
 The profile and every other gate remain, but `qa`/`verify` run their language
 tests without a project acceptance suite and `harden` runs language mutation
 only. The project-spec workflow below applies only to `project` policy.
+Converting an existing project is an explicit
+`get-agent-project --migrate-spec-policy family` operation, never a hand edit
+or ordinary upgrade.
 
 The project tools live in `.swarmforge/bin`. Before running a gate manually:
 

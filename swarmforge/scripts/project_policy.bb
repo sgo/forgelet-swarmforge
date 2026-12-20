@@ -10,6 +10,11 @@
 (def policy-directory "swarmforge")
 (def policy-key "spec_policy")
 (def policy-values #{"project" "family"})
+(def migration-record-name "spec-policy-migration.conf")
+(def migration-schema "forgelet.spec-policy-migration/v1")
+
+(defn migration-record-file [root]
+  (fs/path root ".swarmforge" migration-record-name))
 
 (defn policy-file [root]
   (fs/path root policy-directory policy-file-name))
@@ -65,11 +70,15 @@
 (defn family? [root]
   (= :family (read-policy root)))
 
+(defn policy-content [value]
+  (let [policy (policy-value value)]
+    (str "# Forgelet project specification policy.\n"
+         policy-key "=" (name policy) "\n")))
+
 (defn write-policy! [root value]
   (let [policy (policy-value value)
         file (policy-file root)
-        text (str "# Forgelet project specification policy.\n"
-                  policy-key "=" (name policy) "\n")]
+        text (policy-content policy)]
     (fs/create-dirs (fs/parent file))
     (let [temporary (fs/create-temp-file
                      {:dir (fs/parent file)
@@ -83,74 +92,122 @@
           (throw error))))
     policy))
 
-(defn remove-feature-inputs [stage]
-  (update stage :stamp
-          (fn [inputs]
-            (vec (remove #(contains? #{:features "features"} %) inputs)))))
+(defn render-edn [value]
+  (with-out-str
+    (binding [pprint/*print-right-margin* 100]
+      (pprint/pprint value))))
 
-(defn acceptance-command? [command]
+(defn project-gherkin-input? [input]
+  (contains? #{:features "features" "acceptance"
+               "scripts/run-acceptance-tests.sh"}
+             input))
+
+(defn remove-project-gherkin-inputs [stage]
+  (if (contains? stage :stamp)
+    (update stage :stamp
+            (fn [inputs]
+              (vec (remove project-gherkin-input? inputs))))
+    stage))
+
+(defn project-gherkin-command? [command]
   (let [parts (if (string? command) [command] command)]
     (boolean
-     (some #(str/includes? (str %) "scripts/run-acceptance-tests.sh")
+     (some #(or (str/includes? (str %) "scripts/run-acceptance-tests.sh")
+                (str/includes? (str %) "gherkin-mutation"))
            parts))))
 
-(defn remove-acceptance-evidence [stage]
-  (update stage :evidence
-          (fn [evidence]
-            (vec (remove #(= "target/acceptance/acceptance.log" %)
-                         (or evidence []))))))
+(defn project-gherkin-evidence? [path]
+  (let [text (str path)]
+    (or (str/includes? text "target/acceptance/")
+        (str/includes? text "target/gherkin-mutation/"))))
 
-(defn language-only-mutation-stage [template-kind stage]
-  (let [stage (-> stage
-                  remove-feature-inputs
-                  (update :stamp
-                          (fn [inputs]
-                            (vec (remove #(contains? #{"acceptance"
-                                                      "scripts/run-acceptance-tests.sh"}
-                                                    %)
-                                         inputs)))))]
-    (if (= "java-maven" template-kind)
-      (assoc stage
-             :runs [["mvn" "-Pwith-mutation-tests"
-                     "-DoutputFormats=XML,HTML" "verify"]]
-             :evidence ["target/pit-reports/mutations.xml"])
-      stage)))
+(defn remove-project-gherkin [stage]
+  (cond-> (remove-project-gherkin-inputs stage)
+    (contains? stage :runs)
+    (update :runs
+            (fn [runs]
+              (vec (remove project-gherkin-command? runs))))
 
-(defn family-stage [template-kind stage]
+    (contains? stage :evidence)
+    (update :evidence
+            (fn [evidence]
+              (vec (remove project-gherkin-evidence?
+                           (or evidence [])))))))
+
+(defn family-stage [stage]
   (let [name (:name stage)]
     (cond
       (= name "spec") nil
 
       (= name "harden")
-      (language-only-mutation-stage template-kind stage)
+      (remove-project-gherkin stage)
 
-      (and (= template-kind "java-maven")
-           (contains? #{"qa" "verify"} name))
-      (-> stage
-          remove-feature-inputs
-          remove-acceptance-evidence
-          (update :runs (fn [runs]
-                          (vec (remove acceptance-command? runs))))
-          (update :stamp
-                  (fn [inputs]
-                    (vec (remove #(contains? #{"acceptance"
-                                              "scripts/run-acceptance-tests.sh"}
-                                            %)
-                                 inputs)))))
+      (contains? #{"qa" "verify"} name)
+      (remove-project-gherkin stage)
 
       :else
-      (remove-feature-inputs stage))))
+      (remove-project-gherkin stage))))
+
+(defn validate-stage-config! [config]
+  (when-not (and (map? config)
+                 (sequential? (:stages config))
+                 (seq (:stages config)))
+    (throw (ex-info "stages.edn must contain a non-empty :stages list"
+                    {:reason :stages-invalid})))
+  (let [stages (:stages config)]
+    (when-not (every? map? stages)
+      (throw (ex-info "Every stage must be an EDN map"
+                      {:reason :stages-invalid})))
+    (let [names (map :name stages)]
+      (when-not (every? #(and (string? %) (not (str/blank? %))) names)
+        (throw (ex-info "Every stage needs a non-empty string :name"
+                        {:reason :stages-invalid})))
+      (when-not (= (count names) (count (distinct names)))
+        (throw (ex-info "Stage names must be unique"
+                        {:reason :stages-invalid}))))
+    config))
+
+(defn validate-project-stage-config! [config]
+  (validate-stage-config! config)
+  (let [stages (:stages config)
+        specs (filter #(= "spec" (:name %)) stages)
+        hardens (filter #(= "harden" (:name %)) stages)]
+    (when-not (= 1 (count specs))
+      (throw (ex-info
+              "Project-spec migration needs exactly one spec stage"
+              {:reason :stages-invalid})))
+    (when (:optional (first specs))
+      (throw (ex-info "The spec stage must be required"
+                      {:reason :stages-invalid})))
+    (when-not (= 1 (count hardens))
+      (throw (ex-info
+              "Project-spec migration needs exactly one harden stage"
+              {:reason :stages-invalid})))
+    (when (:optional (first hardens))
+      (throw (ex-info "The harden stage must be required"
+                      {:reason :stages-invalid})))
+    (when-not (some #(and (not (:optional %))
+                          (not= "spec" (:name %)))
+                    stages)
+      (throw (ex-info
+              "Project-spec migration needs a required implementation stage"
+              {:reason :stages-invalid})))
+    config))
 
 (defn family-stage-config [template-kind config]
-  (when-not (and (map? config)
-                 (seq (:stages config)))
-    (throw (ex-info "stages.edn has no stages"
+  (when-not (contains? #{"generic" "java-maven"} template-kind)
+    (throw (ex-info "template state must be generic or java-maven"
                     {:reason :stages-invalid})))
+  (validate-project-stage-config! config)
   (let [stages (->> (:stages config)
-                    (keep #(family-stage template-kind %))
-                    vec)]
-    (when-not (some #(= "harden" (:name %)) stages)
-      (throw (ex-info "Family-spec stages.edn needs a harden stage"
+                    (keep family-stage)
+                    vec)
+        harden (some #(when (= "harden" (:name %)) %) stages)]
+    (when-not (and harden
+                   (not (:optional harden))
+                   (seq (:runs harden)))
+      (throw (ex-info
+              "Family-spec stages.edn needs a harden stage with language mutation"
                       {:reason :stages-invalid})))
     (when (some #(= "spec" (:name %)) stages)
       (throw (ex-info "Family-spec stages.edn must not have a spec stage"
@@ -158,10 +215,48 @@
     (assoc config :stages stages)))
 
 (defn project-stage-config [config]
-  (when-not (some #(= "spec" (:name %)) (:stages config))
-    (throw (ex-info "Project-spec stages.edn needs a spec stage"
-                    {:reason :stages-invalid})))
+  (validate-project-stage-config! config)
   config)
+
+(defn placeholder-stage? [stage]
+  (some (fn [command]
+          (let [parts (if (string? command) [command] command)]
+            (some #(str/includes? (str %) "scripts/stage-placeholder.sh")
+                  parts)))
+        (:runs stage)))
+
+(defn read-language [root]
+  (let [file (fs/path root "swarmforge" "language.conf")]
+    (when (or (fs/exists? file) (fs/sym-link? file))
+      (when (or (fs/sym-link? file)
+                (not (fs/regular-file? file))
+                (> (fs/size file) 4096))
+        (throw (ex-info "Invalid language.conf"
+                        {:reason :language-invalid})))
+      (let [value (str/trim (slurp (str file)))]
+        (when (or (str/blank? value)
+                  (re-find #"[\r\n]" value))
+          (throw (ex-info "Invalid language.conf"
+                          {:reason :language-invalid})))
+        value))))
+
+(defn detected-template-state [root config]
+  (let [language (read-language root)
+        maven? (or (fs/regular-file? (fs/path root "pom.xml"))
+                   (fs/regular-file? (fs/path root ".mvn" "maven.config"))
+                   (fs/directory? (fs/path root "acceptance" "src" "test" "java")))
+        placeholders? (some placeholder-stage? (:stages config))]
+    (cond
+      placeholders? "generic"
+
+      (and language maven? (not= "Java" language))
+      (throw (ex-info
+              "Project language and Maven template evidence conflict"
+              {:reason :template-ambiguous}))
+
+      (or maven? (= "Java" language)) "java-maven"
+
+      :else "generic")))
 
 (defn write-edn! [file value]
   (let [temporary (fs/create-temp-file
@@ -169,9 +264,7 @@
                     :prefix ".project-policy-stages."})]
     (try
       (spit (str temporary)
-            (with-out-str
-              (binding [pprint/*print-right-margin* 100]
-                (pprint/pprint value))))
+            (render-edn value))
       (fs/move temporary file
                {:replace-existing true :atomic-move true})
       (catch Throwable error

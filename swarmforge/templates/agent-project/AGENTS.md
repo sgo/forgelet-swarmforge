@@ -11,7 +11,8 @@ Read `swarmforge/spec-policy.conf` before assigning spec ownership. When it
 records `spec_policy=family`, the Family owns acceptance specifications: do not
 create project Gherkin, ask for project spec approval, or add Gherkin mutation.
 Routed cards begin in the first implementation stage. A missing policy file
-means `project`.
+means `project`. Do not convert an existing project by hand; use
+`get-agent-project --migrate-spec-policy family`.
 
 The project is language-neutral. Its first card must choose the implementation
 language, write `swarmforge/language.conf`, establish the language's build,
