@@ -1605,3 +1605,539 @@
       (finally
         (sh/sh "tmux" "-S" (str socket) "kill-server")
         (fs/delete-tree forge)))))
+
+(defn control-peer-fixture []
+  (let [root (fs/create-temp-dir {:dir "/tmp" :prefix "sf-tmux-control-peer."})
+        script (fs/path root "control-peer.bb")
+        mode-file (fs/path root "mode")
+        launch-log (fs/path root "launches.log")
+        command-log (fs/path root "commands.log")]
+    (write-file mode-file "normal\n")
+    (write-file
+     script
+     (str "#!/usr/bin/env bb\n"
+          "(require '[clojure.string :as str])\n"
+          "(let [mode-file (first *command-line-args*)\n"
+          "      launch-log (second *command-line-args*)\n"
+          "      command-log (nth *command-line-args* 2)]\n"
+          "  (spit launch-log (str (.pid (java.lang.ProcessHandle/current)) \"\\n\") :append true)\n"
+          "  (if (= \"missing\" (str/trim (slurp mode-file)))\n"
+          "    (do\n"
+          "      (binding [*out* *err*] (println \"can't find session: swarmforge-agent\"))\n"
+          "      (flush)\n"
+          "      (System/exit 1))\n"
+          "    (do\n"
+          "      (println \"%session-changed $0 swarmforge-agent\")\n"
+          "      (flush)\n"
+          "      (loop [number 100]\n"
+          "        (when-let [line (read-line)]\n"
+          "          (spit command-log (str line \"\\n\") :append true)\n"
+          "          (println (str \"%begin 1 \" number \" 1\"))\n"
+          "          (cond\n"
+          "            (str/starts-with? line \"\\\"fail\\\"\")\n"
+          "            (do\n"
+          "              (println \"expected command error\")\n"
+          "              (println (str \"%error 1 \" number \" 1\")))\n"
+          "\n"
+          "            (str/starts-with? line \"\\\"drop\\\"\")\n"
+          "            (do\n"
+          "              (println \"before-drop\")\n"
+          "              (println (str \"%end 1 \" number \" 1\"))\n"
+          "              (flush)\n"
+          "              (println \"%exit fixture-drop\")\n"
+          "              (flush)\n"
+          "              (System/exit 0))\n"
+          "\n"
+          "            (str/starts-with? line \"\\\"async\\\"\")\n"
+          "            (do\n"
+          "              (println \"before\")\n"
+          "              (println \"%output %0 async pane bytes\")\n"
+          "              (println \"after\")\n"
+          "              (println (str \"%end 1 \" number \" 1\"))\n"
+          "              (flush)\n"
+          "              (println \"%message asynchronous-note\")\n"
+          "              (println \"%layout-change @0 bbbb 80x24 0\"))\n"
+          "\n"
+          "            (str/starts-with? line \"\\\"echo-one\\\"\")\n"
+          "            (do (println \"one\") (println (str \"%end 1 \" number \" 1\")))\n"
+          "            (str/starts-with? line \"\\\"echo-two\\\"\")\n"
+          "            (do (println \"two\") (println (str \"%end 1 \" number \" 1\")))\n"
+          "            (str/starts-with? line \"\\\"echo-three\\\"\")\n"
+          "            (do (println \"three\") (println (str \"%end 1 \" number \" 1\")))\n"
+          "            (str/starts-with? line \"\\\"echo-four\\\"\")\n"
+          "            (do (println \"four\") (println (str \"%end 1 \" number \" 1\")))\n"
+          "            :else (println (str \"%end 1 \" number \" 1\")))\n"
+          "          (flush)\n"
+          "          (recur (inc number))))))))\n"))
+    (fs/set-posix-file-permissions script "rwxr-xr-x")
+    {:root root :script script :mode-file mode-file
+     :launch-log launch-log :command-log command-log}))
+
+(defn peer-launch-count [fixture]
+  (let [file (:launch-log fixture)]
+    (if (fs/regular-file? file)
+      (count (remove str/blank? (str/split-lines (slurp (str file)))))
+      0)))
+
+(defn peer-client [root]
+  (get @agent-runner/control-clients (str (fs/absolutize root))))
+
+(deftest persistent-control-mode-frames-commands-and-recovers-from-loss
+  (let [{:keys [root script mode-file command-log] :as fixture}
+        (control-peer-fixture)
+        command (constantly
+                 [script mode-file (:launch-log fixture) command-log])]
+    (try
+      (is (= "\"echo\" \"two words\\012\\044HOME \\042q\\042 \\134\""
+             (agent-runner/control-command-line
+              ["echo" "two words\n$HOME \"q\" \\"])))
+      (binding [agent-runner/*tmux-control-command* command
+                agent-runner/*tmux-control-connect-timeout-ms* 500
+                agent-runner/*tmux-control-command-timeout-ms* 500
+                agent-runner/*tmux-control-reconnect-base-ms* 20
+                agent-runner/*tmux-control-reconnect-max-ms* 80]
+        (let [client (agent-runner/connect-control-connection! root true)]
+          (is client)
+          (is (= :connected
+                 (:state
+                  (edn/read-string
+                   (slurp (str (agent-runner/control-state-file root)))))))
+          (testing "commands are serialized and asynchronous events are separate"
+            (let [results
+                  (mapv deref
+                        [(future (agent-runner/control-command! client
+                                                                ["echo-four"]))
+                         (future (agent-runner/control-command! client
+                                                                ["echo-three"]))
+                         (future (agent-runner/control-command! client
+                                                                ["echo-two"]))
+                         (future (agent-runner/control-command! client
+                                                                ["echo-one"]))])]
+              (is (every? #(zero? (:exit %)) results))
+              (is (= #{"one\n" "two\n" "three\n" "four\n"}
+                     (set (map :out results)))))
+            (let [result (agent-runner/control-command! client ["async"])]
+              (is (zero? (:exit result)))
+              (is (= "before\nafter\n" (:out result)))
+              (is (wait-until
+                   #(let [kinds (set (map :kind @(:events client)))]
+                      (and (contains? kinds "output")
+                           (contains? kinds "message")
+                           (contains? kinds "layout-change")))
+                   1000))))
+          (testing "server command failures stay on the existing connection"
+            (let [result (agent-runner/control-command! client ["fail"])]
+              (is (= 1 (:exit result)))
+              (is (= "expected command error\n" (:err result)))))
+          (testing "connection loss is explicit and causes a new control client"
+            (let [first-process (:process client)
+                  dropped (agent-runner/control-command! client ["drop"])]
+              (is (zero? (:exit dropped)))
+              (is (wait-until
+                   #(= :degraded @(:status (peer-client root))) 1000))
+              (is (= :degraded
+                     (:state
+                      (edn/read-string
+                       (slurp
+                        (str (agent-runner/control-state-file root)))))))
+              (is (wait-until #(not (.isAlive first-process)) 1000))
+              (Thread/sleep 30)
+              (let [reconnected (agent-runner/connect-control-connection! root)]
+                (is reconnected)
+                (is (not (identical? client reconnected)))
+                (is (= 2 (peer-launch-count fixture))))))
+          (testing "session replacement degrades until the replacement attaches"
+            (write-file mode-file "missing\n")
+            (let [missing (agent-runner/connect-control-connection! root true)]
+              (is (nil? missing))
+              (is (= :degraded
+                     (:state
+                      (edn/read-string
+                       (slurp
+                        (str (agent-runner/control-state-file root)))))))
+              (is (= 3 (peer-launch-count fixture))))
+            (write-file mode-file "normal\n")
+            (let [replacement
+                  (agent-runner/connect-control-connection! root true)]
+              (is replacement)
+              (is (= :connected @(:status replacement)))
+              (is (zero? (:exit
+                          (agent-runner/control-command!
+                           replacement ["has-session" "-t" "swarmforge-agent"]))))
+              (is (= 4 (peer-launch-count fixture)))))
+          (testing "shutdown closes and reaps the tmux client"
+            (let [client (peer-client root)
+                  process (:process client)]
+              (agent-runner/shutdown-control-connection! root)
+              (is (not (.isAlive process)))
+              (is (nil? (peer-client root)))))))
+      (finally
+        (agent-runner/shutdown-control-connection! root)
+        (fs/delete-tree root)))))
+
+(defn idle-tmux-fixture []
+  (let [forge (fs/create-temp-dir {:dir "/tmp" :prefix "sf-tmux-idle."})
+        project (fs/path forge "projects" "agent")
+        state-dir (fs/path project ".swarmforge")
+        socket (fs/path state-dir "agent-tmux.sock")
+        fake (fs/path state-dir "fake-shell-agent.sh")
+        input-log (fs/path state-dir "fake-agent-input.log")
+        child-pid-file (fs/path state-dir "fake-agent.pid")
+        wrapper-dir (fs/path forge "bin")
+        wrapper (fs/path wrapper-dir "tmux")
+        launch-log (fs/path forge "tmux-launches.log")
+        real-tmux (str (fs/which "tmux"))]
+    (write-file (fs/path state-dir "single-agent") "agent\n")
+    (write-file
+     fake
+     (str "#!/bin/sh\n"
+          "printf '%s\\n' \"$$\" > "
+          (agent-runner/sq (str child-pid-file)) "\n"
+          "printf '<<AGENT READY>>\\n'\n"
+          "while IFS= read -r line; do\n"
+          "  printf '%s\\n' \"$line\" >> "
+          (agent-runner/sq (str input-log)) "\n"
+          "  case \"$line\" in\n"
+          "    *req-promote-idle-response*)\n"
+          "      mkdir -p .swarmforge/dashboard/requests/done\n"
+          "      mv .swarmforge/dashboard/requests/pending/req-promote-idle-response.request "
+          ".swarmforge/dashboard/requests/done/req-promote-idle-response.request\n"
+          "      ;;\n"
+          "  esac\n"
+          "  printf '<<AGENT READY>>\\n'\n"
+          "done\n"))
+    (fs/set-posix-file-permissions fake "rwxr-xr-x")
+    (write-file
+     wrapper
+     (str "#!/bin/sh\n"
+          "printf '%s\\n' \"$$ $*\" >> " (agent-runner/sq (str launch-log)) "\n"
+          "exec " (agent-runner/sq real-tmux) " \"$@\"\n"))
+    (fs/set-posix-file-permissions wrapper "rwxr-xr-x")
+    (fs/create-dirs state-dir)
+    (is (zero? (:exit
+                (sh/sh "tmux" "-S" (str socket)
+                       "new-session" "-d" "-s" "swarmforge-agent"
+                       "-x" "120" "-y" "40" "-c" (str project)
+                       (str "bash " (agent-runner/sq (str fake)))))))
+    {:forge forge :project project :socket socket :input-log input-log
+     :child-pid-file child-pid-file :wrapper-dir wrapper-dir
+     :launch-log launch-log :fake fake}))
+
+(defn launch-count [file]
+  (if (fs/regular-file? file)
+    (count (remove str/blank? (str/split-lines (slurp (str file)))))
+    0))
+
+(defn start-fixture-runner [fixture & [agent-command]]
+  (let [path (str (:wrapper-dir fixture) ":" (System/getenv "PATH"))]
+    (bp/process
+     {:dir (str (:project fixture))
+      :out :string
+      :err :string
+      :env (assoc (into {} (System/getenv)) "PATH" path)}
+     "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                       "agent-runner.bb"))
+     "--root" (str (:project fixture))
+     "--no-serve"
+     "--interval" "1"
+     "--idle-nudge-seconds" "1"
+     "--nudge-cooldown-seconds" "60"
+     "--agent-command" (or agent-command "unused"))))
+
+(defn stop-fixture-runner! [fixture runner]
+  (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                            "agent-runner.bb"))
+         "--root" (str (:project fixture)) "--stop")
+  (wait-until #(not (.isAlive (:proc runner))) 5000))
+
+(defn fixture-controller-state [project]
+  (let [file (fs/path project ".swarmforge" "agent-controller.edn")]
+    (when (fs/regular-file? file)
+      (try
+        (edn/read-string (slurp (str file)))
+        (catch Throwable _ nil)))))
+
+(defn fixture-session? [fixture]
+  (let [socket (str (:socket fixture))]
+    (and (fs/exists? socket)
+         (zero? (:exit (sh/sh "tmux" "-S" socket
+                              "has-session" "-t" "swarmforge-agent"))))))
+
+(defn fixture-resource-identities [fixture]
+  (let [project (:project fixture)
+        state (fixture-controller-state project)
+        server-pid
+        (when (fixture-session? fixture)
+          (parse-long
+           (str/trim
+            (:out (sh/sh "tmux" "-S" (str (:socket fixture))
+                         "display-message" "-p"
+                         "-t" "swarmforge-agent" "#{pid}")))))
+        pane-pid
+        (when (fixture-session? fixture)
+          (first
+           (keep
+            parse-long
+            (str/split-lines
+             (:out (sh/sh "tmux" "-S" (str (:socket fixture))
+                          "list-panes" "-t" "swarmforge-agent"
+                          "-F" "#{pane_pid}"))))))
+        child-pid
+        (when (fs/regular-file? (:child-pid-file fixture))
+          (try
+            (parse-long
+             (str/trim (slurp (str (:child-pid-file fixture)))))
+            (catch Throwable _ nil)))]
+    (->> [(:tmux_pid state) server-pid pane-pid child-pid]
+         (keep agent-runner/process-identity)
+         (group-by :pid)
+         (vals)
+         (map first)
+         (vec))))
+
+(defn fixture-resources-absent? [fixture identities]
+  (let [project (:project fixture)]
+    (and (not (fixture-session? fixture))
+         (not (fs/exists? (:socket fixture)))
+         (not (fs/exists? (fs/path project ".swarmforge" "tmux-socket")))
+         (not (fs/exists? (fs/path project ".swarmforge"
+                                  "agent-controller.edn")))
+         (not-any? agent-runner/identity-live? identities))))
+
+(deftest real-tmux-idle-supervision-uses-one-control-client
+  (let [{:keys [forge project socket input-log child-pid-file launch-log]
+         :as fixture} (idle-tmux-fixture)
+        runner (start-fixture-runner fixture)]
+    (try
+      (is (wait-until
+           #(and (fs/regular-file?
+                  (fs/path project ".swarmforge" "agent-controller.edn"))
+                 (= :connected
+                    (:state
+                     (edn/read-string
+                      (slurp (str (fs/path project ".swarmforge"
+                                          "agent-controller.edn")))))))
+           5000))
+      (let [initial-launches (launch-count launch-log)]
+        (is (= 1 initial-launches)
+            "adopting a live session starts one long-lived control client")
+        (Thread/sleep 2500)
+        (is (= initial-launches (launch-count launch-log))
+            "idle polling starts no additional tmux clients")
+        (pack-dashboard-request/create-routed-card!
+         project "req-promote-idle-response" "idle-response"
+         "idle-response" "Complete the harmless response fixture.")
+        (is (wait-until
+             #(and (fs/regular-file?
+                    (fs/path project ".swarmforge" "dashboard" "requests"
+                             "done" "req-promote-idle-response.request"))
+                   (fs/regular-file? input-log)
+                   (str/includes? (slurp (str input-log))
+                                  "req-promote-idle-response"))
+             5000))
+        ;; Confirm the fixture through an ordinary request: confirmed routed
+        ;; cards are intentionally removed from continuation eligibility.
+        (pack-dashboard-request/create-request!
+         project "Exercise the harmless continuation fixture."
+         "req-idle-continuation")
+        (is (wait-until
+             #(and (fs/regular-file? input-log)
+                   (>= (count
+                        (re-seq
+                         #"\[phone req-idle-continuation\]"
+                         (slurp (str input-log))))
+                       2))
+             6000))
+        (is (= initial-launches (launch-count launch-log))
+            "request delivery and continuation use the existing control client")
+        (let [state (edn/read-string
+                     (slurp (str (fs/path project ".swarmforge"
+                                         "agent-controller.edn"))))
+              control-pid (:tmux_pid state)
+              control-identity
+              (stage-jobs/process-start-identity control-pid)
+              child-pid
+              (parse-long (str/trim (slurp (str child-pid-file))))
+              child-identity
+              (stage-jobs/process-start-identity child-pid)
+              server-pid
+              (parse-long
+               (str/trim
+                (:out (sh/sh "tmux" "-S" (str socket)
+                             "display-message" "-p"
+                             "-t" "swarmforge-agent" "#{pid}"))))
+              server-identity
+              (stage-jobs/process-start-identity server-pid)]
+          (is (true? (stop-fixture-runner! fixture runner)))
+          (is (not (fs/exists? (fs/path project ".swarmforge"
+                                         "agent-tmux.sock"))))
+          (is (not (fs/exists? (fs/path project ".swarmforge"
+                                         "agent-controller.edn"))))
+          (is (not (fs/exists? (fs/path project ".swarmforge"
+                                         "tmux-socket"))))
+          (is (not (stage-jobs/process-matches? control-pid control-identity)))
+          (is (not (stage-jobs/process-matches? child-pid child-identity)))
+          (is (not (stage-jobs/process-matches? server-pid server-identity)))))
+      (let [before-restart (launch-count launch-log)
+            restarted (start-fixture-runner fixture)]
+        (try
+          (is (wait-until
+               #(let [state-file
+                      (fs/path project ".swarmforge" "agent-controller.edn")]
+                  (and (fs/regular-file? state-file)
+                       (= :connected
+                          (:state
+                           (edn/read-string (slurp (str state-file)))))
+                       (fs/regular-file? child-pid-file)))
+               5000))
+          (let [restarted-launches (launch-count launch-log)]
+            (is (> restarted-launches before-restart)
+                "restart starts a replacement session and control client")
+            (Thread/sleep 2200)
+            (is (= restarted-launches (launch-count launch-log))
+                "the replacement controller remains steady while idle"))
+          (finally
+            (stop-fixture-runner! fixture restarted)
+            (when (.isAlive (:proc restarted))
+              (bp/destroy-tree restarted)))))
+      (finally
+        (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                                  "agent-runner.bb"))
+               "--root" (str project) "--stop")
+        (when (.isAlive (:proc runner))
+          (bp/destroy-tree runner))
+        (sh/sh "tmux" "-S" (str socket) "kill-server")
+        (fs/delete-tree forge)))))
+
+(deftest project-open-close-is-a-fully-owned-tmux-lifecycle
+  (let [first (idle-tmux-fixture)
+        second (idle-tmux-fixture)
+        first-runner (start-fixture-runner first)
+        second-runner (start-fixture-runner second)]
+    (try
+      (is (wait-until
+           #(and (= :connected
+                    (:state (fixture-controller-state (:project first))))
+                 (= :connected
+                    (:state (fixture-controller-state (:project second)))))
+           5000))
+      (let [first-identities (fixture-resource-identities first)
+            second-identities (fixture-resource-identities second)
+            second-state (fixture-controller-state (:project second))]
+        (is (seq first-identities))
+        (is (seq second-identities))
+        (testing "stop-agent removes every resource for one project"
+          (let [stopped
+                (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                                          "agent-runner.bb"))
+                       "--root" (str (:project first)) "--stop-agent")]
+            (is (zero? (:exit stopped)) (:err stopped)))
+          (is (wait-until
+               #(fixture-resources-absent? first first-identities)
+               5000))
+          (is (.isAlive (:proc first-runner))
+              "the project relay remains available after stopping its agent")
+          (is (= :connected
+                 (:state (fixture-controller-state (:project second)))))
+          (is (= (:connection_id second-state)
+                 (:connection_id
+                  (fixture-controller-state (:project second)))))
+          (is (every? agent-runner/identity-live? second-identities))
+          (is (fixture-session? second)))
+        (is (true? (stop-fixture-runner! first first-runner)))
+        (is (not (.isAlive (:proc first-runner))))
+        (testing "restart creates fresh resources and leaves no prior process"
+          (doseq [_ [1 2]]
+            (let [runner (start-fixture-runner
+                          first
+                          (str "bash " (agent-runner/sq
+                                       (str (:fake first)))))
+                  identities (atom [])]
+              (try
+                (is (wait-until
+                     #(and (= :connected
+                              (:state
+                               (fixture-controller-state (:project first))))
+                           (fixture-session? first))
+                     5000))
+                (reset! identities (fixture-resource-identities first))
+                (is (seq @identities))
+                (finally
+                  (stop-fixture-runner! first runner)
+                  (when (.isAlive (:proc runner))
+                    (bp/destroy-tree runner))))
+             (is (wait-until
+                  #(fixture-resources-absent? first @identities)
+                  5000)))))
+         (testing "the other project remains intact until its own close"
+           (is (= :connected
+                  (:state (fixture-controller-state (:project second)))))
+           (is (every? agent-runner/identity-live? second-identities))
+           (is (fixture-session? second))
+           (is (true? (stop-fixture-runner! second second-runner)))
+           (is (wait-until
+                #(fixture-resources-absent? second second-identities)
+                5000))))
+      (finally
+        (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                                  "agent-runner.bb"))
+               "--root" (str (:project first)) "--stop")
+        (sh/sh "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                                  "agent-runner.bb"))
+               "--root" (str (:project second)) "--stop")
+        (doseq [runner [first-runner second-runner]]
+          (when (.isAlive (:proc runner))
+            (bp/destroy-tree runner)))
+        (sh/sh "tmux" "-S" (str (:socket first)) "kill-server")
+        (sh/sh "tmux" "-S" (str (:socket second)) "kill-server")
+        (fs/delete-tree (:forge first))
+        (fs/delete-tree (:forge second))))))
+
+(deftest failed-start-runs-the-owning-cleanup
+  (let [{:keys [forge project socket fake child-pid-file wrapper-dir]
+         :as fixture} (idle-tmux-fixture)
+        failing (fs/path project ".swarmforge" "failing-agent.sh")]
+    (try
+      (sh/sh "tmux" "-S" (str socket) "kill-server")
+      (write-file
+       failing
+       (str "#!/bin/sh\n"
+            "printf '%s\\n' \"$$\" > "
+            (agent-runner/sq (str child-pid-file)) "\n"
+            "sleep 3\n"
+            "exit 23\n"))
+      (fs/set-posix-file-permissions failing "rwxr-xr-x")
+      (let [path (str wrapper-dir ":" (System/getenv "PATH"))
+            runner
+            (bp/process
+             {:dir (str project)
+              :out :string
+              :err :string
+              :env (assoc (into {} (System/getenv)) "PATH" path)}
+             "bb" (str (fs/path repo-root "swarmforge" "scripts"
+                               "agent-runner.bb"))
+             "--root" (str project)
+             "--once" "--no-serve"
+             "--agent-command"
+             (str "bash " (agent-runner/sq (str failing))))
+            captured (atom [])]
+        (try
+          (is (wait-until
+               #(and (= :connected
+                        (:state (fixture-controller-state project)))
+                     (fixture-session? fixture)
+                     (fs/regular-file? child-pid-file))
+               4000))
+          (reset! captured (fixture-resource-identities fixture))
+          (is (seq @captured))
+          (is (wait-until #(not (.isAlive (:proc runner))) 6000))
+          (is (not (zero? (:exit @runner))))
+          (is (wait-until
+               #(fixture-resources-absent? fixture @captured)
+               5000))
+        (finally
+          (when (.isAlive (:proc runner))
+            (bp/destroy-tree runner)))))
+    (finally
+      (sh/sh "tmux" "-S" (str socket) "kill-server")
+      (fs/delete-tree forge)))))

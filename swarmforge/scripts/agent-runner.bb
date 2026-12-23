@@ -7,10 +7,14 @@
             [clojure.java.shell :as sh]
             [clojure.string :as str])
   (:import [java.io FileNotFoundException]
+           [java.io BufferedReader BufferedWriter InputStreamReader OutputStreamWriter]
            [java.nio.channels Channels FileChannel]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Files LinkOption
             NoSuchFileException OpenOption StandardOpenOption]
-           [java.nio.file.attribute BasicFileAttributes]))
+           [java.nio.file.attribute BasicFileAttributes]
+           [java.util ArrayList]
+           [java.util.concurrent TimeUnit]))
 
 (load-file (str (fs/path (fs/parent *file*) "stage_jobs.bb")))
 (load-file (str (fs/path (fs/parent *file*) "pack_dashboard_request.bb")))
@@ -156,7 +160,7 @@
          (and (str/includes? command "agent-runner")
               (str/includes? command (str "--root " root))))))
 
-(declare stop-agent! clear-login-required!)
+(declare stop-agent! clear-login-required! process-state)
 
 (defn wait-for-runner-stop! [root pid timeout-ms]
   (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
@@ -745,11 +749,548 @@
         (fs/delete-if-exists file)
         (sh/sh "unlink" (str file))))))
 
+(def control-schema "forgelet.agent-controller/v1")
+(def control-event-limit 64)
+(def control-diagnostic-limit 16)
+
+(def control-notification-kinds
+  #{"client-detached" "client-session-changed" "config-error"
+    "continue" "exit" "extended-output" "layout-change" "message"
+    "output" "pane-mode-changed" "paste-buffer-changed"
+    "paste-buffer-deleted" "pause" "session-changed" "session-renamed"
+    "session-window-changed" "sessions-changed" "subscription-changed"
+    "unlinked-window-add" "unlinked-window-close" "unlinked-window-renamed"
+    "window-add" "window-close" "window-pane-changed" "window-renamed"})
+
+(def ^:dynamic *tmux-control-command* nil)
+(def ^:dynamic *tmux-control-connect-timeout-ms* 5000)
+(def ^:dynamic *tmux-control-command-timeout-ms* 5000)
+(def ^:dynamic *tmux-control-reconnect-base-ms* 1000)
+(def ^:dynamic *tmux-control-reconnect-max-ms* 30000)
+
+(def control-clients (atom {}))
+(def control-clients-lock (Object.))
+
+(defn control-state-file [root]
+  (fs/path root ".swarmforge" "agent-controller.edn"))
+
+(defn tmux-quote [value]
+  ;; Control mode sends commands as newline-delimited tmux command language.
+  ;; Octal escapes keep embedded newlines, quotes, '$' and backslashes from
+  ;; changing either the protocol frame or tmux's own argument expansion.
+  (let [escaped (-> (str value)
+                    (str/replace "\\" "\\134")
+                    (str/replace "\"" "\\042")
+                    (str/replace "$" "\\044")
+                    (str/replace "\n" "\\012")
+                    (str/replace "\r" "\\015")
+                    (str/replace "\t" "\\011"))]
+    (str "\"" escaped "\"")))
+
+(defn control-command-line [args]
+  (str/join " " (map tmux-quote args)))
+
+(defn control-notification-kind [line]
+  (second (re-find #"^%([a-z][a-z0-9-]*)(?:\s|$)" line)))
+
+(defn control-notification? [line]
+  (contains? control-notification-kinds
+             (control-notification-kind line)))
+
+(defn control-output [lines]
+  (if (empty? lines)
+    ""
+    (str (str/join "\n" lines) "\n")))
+
+(defn process-alive? [^java.lang.Process process]
+  (boolean
+   (and process
+        (try
+          (.isAlive process)
+          (catch Throwable _ false)))))
+
+(defn bounded-text [value limit]
+  (let [text (str (or value ""))]
+    (if (<= (count text) limit)
+      text
+      (str (subs text 0 limit) "..."))))
+
+(defn write-control-state! [client]
+  (when client
+    (try
+      (fs/create-dirs (fs/parent (control-state-file (:root client))))
+      (stage-jobs/atomic-write-edn!
+       (control-state-file (:root client))
+       (cond-> {:schema control-schema
+                :state @(:status client)
+                :socket (:socket client)
+                :connection_id (:connection-id client)
+                :tmux_pid (:pid client)
+                :reconnect_attempts @(:reconnect-attempts client)
+                :observed_at (System/currentTimeMillis)}
+         (not= 0 @(:next-reconnect-at client))
+         (assoc :next_reconnect_at @(:next-reconnect-at client))
+         @(:last-error client)
+         (assoc :last_error @(:last-error client))))
+      (catch Throwable _ nil))))
+
+(defn record-control-event! [client line]
+  (let [event {:kind (or (control-notification-kind line) "protocol")
+               :line line
+               :observed_at (System/currentTimeMillis)}]
+    (swap! (:events client)
+           (fn [events]
+             (vec (take-last control-event-limit (conj events event)))))))
+
+(defn record-control-diagnostic! [client line]
+  (swap! (:diagnostics client)
+         (fn [lines]
+           (vec (take-last control-diagnostic-limit (conj lines line))))))
+
+(defn mark-control-connected! [client]
+  (when (nil? @(:close-intent client))
+    (reset! (:status client) :connected)
+    (reset! (:last-error client) nil)
+    (reset! (:reconnect-attempts client) 0)
+    (reset! (:next-reconnect-at client) 0)
+    (write-control-state! client)))
+
+(defn mark-control-degraded! [client reason detail]
+  (when (nil? @(:close-intent client))
+    (let [already? (= :degraded @(:status client))
+          attempts (if already?
+                     (max 1 @(:reconnect-attempts client))
+                     (inc (long @(:reconnect-attempts client))))
+          base (max 1 (long (:reconnect-base-ms client)))
+          maximum (max base (long (:reconnect-max-ms client)))
+          delay (min maximum
+                     (* base (bit-shift-left 1 (min 16 (dec attempts)))))
+          detail (bounded-text
+                  (or (not-empty detail)
+                      (last @(:diagnostics client))
+                      reason)
+                  400)]
+      (reset! (:status client) :degraded)
+      (reset! (:last-error client) detail)
+      (reset! (:reconnect-attempts client) attempts)
+      (reset! (:next-reconnect-at client)
+              (+ (System/currentTimeMillis) delay))
+      (write-control-state! client))))
+
+(defn protocol-error! [client detail]
+  (when (nil? @(:close-intent client))
+    (reset! (:last-error client)
+            (str "tmux control protocol error: " (bounded-text detail 240)))
+    (reset! (:status client) :degraded)
+    (write-control-state! client)))
+
+(defn begin-control-command! [client line]
+  ;; The command number is parsed separately below so a malformed frame cannot
+  ;; accidentally acquire the wrong delimiter.
+  (if-let [[_ number flags]
+           (re-matches #"^%begin\s+\d+\s+(\d+)\s+(-?\d+)\s*$" line)]
+    (let [number (Long/parseLong number)
+          flags (Long/parseLong flags)
+          active @(:active client)]
+      (cond
+        (and active (nil? (:result active)))
+        (protocol-error! client
+                         (str "new command block " number
+                              " began before command " (:number active)
+                              " ended"))
+
+        :else
+        (do
+          (reset! (:active client)
+                  {:number number :flags flags :lines [] :result nil})
+          (when (= :connecting @(:status client))
+            (mark-control-connected! client)))))
+    (protocol-error! client
+                     (str "malformed command delimiter: " line))))
+
+(defn end-control-command! [client line]
+  (if-let [[_ status number]
+           (re-matches #"^%(end|error)\s+\d+\s+(\d+)\s+-?\d+\s*$" line)]
+    (let [number (Long/parseLong number)
+          active @(:active client)]
+      (cond
+        (nil? active)
+        (protocol-error! client
+                         (str "%" status " " number
+                              " arrived without a matching %begin"))
+
+        (not= number (:number active))
+        (protocol-error! client
+                         (str "%" status " " number
+                              " did not match command " (:number active)))
+
+        :else
+        (let [output (control-output (:lines active))
+              result {:ok? (= "end" status)
+                      :number number
+                      :flags (:flags active)
+                      :out (if (= "end" status) output "")
+                      :err (if (= "error" status) output "")}]
+          (swap! (:active client) assoc :result result))))
+    (protocol-error! client
+                     (str "malformed command result delimiter: " line))))
+
+(defn connection-ended! [client]
+  (if (nil? @(:close-intent client))
+    (let [detail (or @(:last-error client)
+                     (last @(:diagnostics client))
+                     "tmux control connection closed")]
+      (mark-control-degraded! client :connection-lost detail))
+    (when-not (= :closed @(:status client))
+      (reset! (:status client) :closing))))
+
+(defn handle-control-line! [client line]
+  (cond
+    (str/starts-with? line "%begin ")
+    (begin-control-command! client line)
+
+    (or (str/starts-with? line "%end ")
+        (str/starts-with? line "%error "))
+    (end-control-command! client line)
+
+    (= line "%session-changed")
+    (do
+      (record-control-event! client line)
+      (mark-control-connected! client))
+
+    (str/starts-with? line "%session-changed ")
+    (do
+      (record-control-event! client line)
+      (mark-control-connected! client))
+
+    (and (control-notification? line)
+         (not (str/starts-with? line "%exit")))
+    (record-control-event! client line)
+
+    (str/starts-with? line "%exit")
+    (do
+      (record-control-event! client line)
+      (if (nil? @(:close-intent client))
+        (mark-control-degraded!
+         client :server-exit
+         (or (not-empty (str/trim (subs line 5)))
+             "tmux control connection exited"))
+        (reset! (:status client) :closing)))
+
+    :else
+    (let [active @(:active client)]
+      (cond
+        (and active (nil? (:result active)))
+        (swap! (:active client) update :lines conj line)
+
+        :else
+        (record-control-diagnostic! client line)))))
+
+(defn wait-for-process! [^java.lang.Process process timeout-ms]
+  (when process
+    (try
+      (.waitFor process (max 0 (long timeout-ms)) TimeUnit/MILLISECONDS)
+      (catch InterruptedException _
+        (.interrupt (Thread/currentThread))
+        false)
+      (catch Throwable _ false))))
+
+(defn stop-control-client!
+  ([client]
+   (stop-control-client! client :closed))
+  ([client final-status]
+   (when client
+     (reset! (:close-intent client) final-status)
+     (try
+       (.close ^BufferedWriter (:writer client))
+       (catch Throwable _ nil))
+     (let [process (:process client)]
+       (when (and (process-alive? process)
+                  (not (wait-for-process! process 300)))
+         (try
+           (.destroy process)
+           (catch Throwable _ nil))
+         (when (and (process-alive? process)
+                    (not (wait-for-process! process 1000)))
+           (try
+             (.destroyForcibly process)
+             (catch Throwable _ nil))
+           (wait-for-process! process 1000)))
+       (try
+         (.close ^BufferedReader (:reader client))
+         (catch Throwable _ nil)))
+     (reset! (:status client) final-status)
+     (when (= :degraded final-status)
+       (write-control-state! client))
+     client)))
+
+(defn control-client-connected? [client]
+  (and client
+       (= :connected @(:status client))
+       (process-alive? (:process client))))
+
+(defn control-process-command [root]
+  (let [override *tmux-control-command*]
+    (cond
+      (fn? override) (mapv str (override root))
+      (sequential? override) (mapv str override)
+      (string? override) [override]
+      :else ["tmux" "-S" (str (agent-socket root))
+             "-C" "attach-session" "-t" session-name])))
+
+(defn start-control-client! [root reconnect-attempts]
+  (let [root (fs/absolutize root)
+        command (control-process-command root)
+        key (str root)]
+    (try
+      (let [builder (doto (ProcessBuilder. (ArrayList. command))
+                      (.redirectErrorStream true))
+            process (.start builder)
+            reader (BufferedReader.
+                    (InputStreamReader.
+                     (.getInputStream process)
+                     StandardCharsets/UTF_8))
+            writer (BufferedWriter.
+                    (OutputStreamWriter.
+                     (.getOutputStream process)
+                     StandardCharsets/UTF_8))
+            client
+            {:root key
+             :socket (str (agent-socket root))
+             :connection-id (str (java.util.UUID/randomUUID))
+             :process process
+             :pid (.pid process)
+             :reader reader
+             :writer writer
+             :status (atom :connecting)
+             :close-intent (atom nil)
+             :last-error (atom nil)
+             :reconnect-attempts (atom (long reconnect-attempts))
+             :next-reconnect-at (atom 0)
+             :active (atom nil)
+             :events (atom [])
+             :diagnostics (atom [])
+             :connect-timeout-ms (long *tmux-control-connect-timeout-ms*)
+             :command-timeout-ms (long *tmux-control-command-timeout-ms*)
+             :reconnect-base-ms (long *tmux-control-reconnect-base-ms*)
+             :reconnect-max-ms (long *tmux-control-reconnect-max-ms*)
+             :command-lock (Object.)}
+            reader-thread
+            (doto (Thread.
+                   (fn []
+                     (try
+                       (loop []
+                         (when-let [line (.readLine reader)]
+                           (handle-control-line! client line)
+                           (recur)))
+                       (catch java.io.IOException _ nil)
+                       (catch Throwable error
+                         (when (nil? @(:close-intent client))
+                           (mark-control-degraded!
+                            client :reader-failure (or (ex-message error)
+                                                       (str error)))))
+                       (finally
+                         (connection-ended! client)))))
+              (.setDaemon true)
+              (.setName (str "tmux-control-" (fs/file-name root)))
+              (.start))]
+        (swap! control-clients assoc key client)
+        (write-control-state! client)
+        client)
+      (catch Throwable error
+        (let [client
+              {:root key
+               :socket (str (agent-socket root))
+               :connection-id (str (java.util.UUID/randomUUID))
+               :process nil
+               :pid nil
+               :reader nil
+               :writer nil
+               :status (atom :degraded)
+               :close-intent (atom nil)
+               :last-error (atom (or (ex-message error) (str error)))
+               :reconnect-attempts (atom (inc (long reconnect-attempts)))
+               :next-reconnect-at
+               (atom (+ (System/currentTimeMillis)
+                        (max 1 (long *tmux-control-reconnect-base-ms*))))
+               :active (atom nil)
+               :events (atom [])
+               :diagnostics (atom [])
+               :connect-timeout-ms
+               (long *tmux-control-connect-timeout-ms*)
+               :command-timeout-ms
+               (long *tmux-control-command-timeout-ms*)
+               :reconnect-base-ms
+               (long *tmux-control-reconnect-base-ms*)
+               :reconnect-max-ms
+               (long *tmux-control-reconnect-max-ms*)
+               :command-lock (Object.)}]
+          (swap! control-clients assoc key client)
+          (write-control-state! client)
+          client)))))
+
+(defn wait-for-control-client! [client]
+  (if-not client
+    nil
+    (let [deadline (+ (System/currentTimeMillis)
+                      (max 0 (long (:connect-timeout-ms client))))]
+      (loop []
+        (cond
+          (control-client-connected? client)
+          client
+
+          (> (System/currentTimeMillis) deadline)
+          (do
+            (mark-control-degraded! client :connect-timeout
+                                    "tmux control connection did not attach")
+            (stop-control-client! client :degraded)
+            nil)
+
+          (= :connecting @(:status client))
+          (if (process-alive? (:process client))
+            (do
+              (Thread/sleep 10)
+              (recur))
+            (do
+              (mark-control-degraded! client :connection-lost
+                                      (or @(:last-error client)
+                                          (last @(:diagnostics client))))
+              nil))
+
+          :else
+          nil)))))
+
+(defn connect-control-connection!
+  ([root]
+   (connect-control-connection! root false))
+  ([root force?]
+   (let [root (fs/absolutize root)
+         key (str root)
+         selected
+         (locking control-clients-lock
+           (let [existing (get @control-clients key)
+                 previous-attempts
+                 (if existing
+                   (long @(:reconnect-attempts existing))
+                   0)
+                 now (System/currentTimeMillis)]
+             (cond
+               (and (not force?)
+                    (control-client-connected? existing))
+               existing
+
+               (and existing
+                    (not force?)
+                    (= :connecting @(:status existing))
+                    (process-alive? (:process existing)))
+               existing
+
+               (and existing
+                    (not force?)
+                    (= :degraded @(:status existing))
+                    (< now (long (or @(:next-reconnect-at existing) 0))))
+               nil
+
+               :else
+               (do
+                 (when existing
+                   (stop-control-client!
+                    existing
+                    (if (control-client-connected? existing)
+                      :reconnecting
+                      :closed)))
+                 (start-control-client! root
+                                        (if (and existing
+                                                 (= :degraded
+                                                    @(:status existing)))
+                                          previous-attempts
+                                          (if force? previous-attempts 0)))))))]
+     (if (control-client-connected? selected)
+       selected
+       (wait-for-control-client! selected)))))
+
+(defn control-degraded-error [root]
+  (let [client (get @control-clients (str (fs/absolutize root)))]
+    (or (some-> client :last-error deref)
+        "tmux control connection is degraded")))
+
+(defn control-command! [client args]
+  (locking (:command-lock client)
+    (cond
+      (not (control-client-connected? client))
+      {:exit 1 :out "" :err (or @(:last-error client)
+                                "tmux control connection is not connected")}
+
+      :else
+      (do
+        (reset! (:active client) nil)
+        (try
+          (.write ^BufferedWriter (:writer client)
+                  (str (control-command-line args) "\n"))
+          (.flush ^BufferedWriter (:writer client))
+          (let [deadline (+ (System/currentTimeMillis)
+                            (max 1
+                                 (long (:command-timeout-ms client))))]
+            (loop []
+              (let [active @(:active client)
+                    result (:result active)]
+                (cond
+                  result
+                  (if (:ok? result)
+                    {:exit 0
+                     :out (:out result)
+                     :err ""
+                     :command-number (:number result)
+                     :flags (:flags result)}
+                    {:exit 1
+                     :out ""
+                     :err (or (not-empty (:err result))
+                              "tmux command failed")
+                     :command-number (:number result)
+                     :flags (:flags result)})
+
+                  (not (control-client-connected? client))
+                  {:exit 1
+                   :out ""
+                   :err (or @(:last-error client)
+                            "tmux control connection was lost")}
+
+                  (> (System/currentTimeMillis) deadline)
+                  (do
+                    (mark-control-degraded!
+                     client :command-timeout
+                     (str "tmux command timed out: " (first args)))
+                    {:exit 1
+                     :out ""
+                     :err "tmux command timed out"})
+
+                  :else
+                  (do
+                    (Thread/sleep 10)
+                    (recur))))))
+          (catch Throwable error
+            (mark-control-degraded!
+             client :write-failure (or (ex-message error) (str error)))
+            {:exit 1
+             :out ""
+             :err (or (ex-message error) "could not write to tmux control")}))))))
+
 (defn tmux [root & args]
+  (let [client (connect-control-connection! root)]
+    (if client
+      (control-command! client args)
+      {:exit 1
+       :out ""
+       :err (control-degraded-error root)})))
+
+(defn start-tmux-session! [root & args]
+  ;; Starting the server/session is an explicit lifecycle transition. All
+  ;; steady-state queries use the control connection above.
   (apply sh/sh "tmux" "-S" (str (agent-socket root)) args))
 
 (defn session? [root]
-  (zero? (:exit (tmux root "has-session" "-t" session-name))))
+  (and (fs/exists? (agent-socket root))
+       (zero? (:exit (tmux root "has-session" "-t" session-name)))))
 
 (defn visible-pane [root]
   (let [result (tmux root "capture-pane" "-p" "-J" "-t" session-name)]
@@ -841,13 +1382,22 @@
 
 (defn name-agent-window! [root]
   (let [window (str session-name ":0")
-        project (str (fs/file-name root))]
+        project (str (fs/file-name root))
+        results
+        [(tmux root "set-window-option" "-t" window
+               "automatic-rename" "off")
+         (tmux root "set-window-option" "-t" window
+               "allow-rename" "off")
+         (tmux root "rename-window" "-t" window project)]]
     ;; The project is a stable label in the attached status line. Without
     ;; automatic-rename off, tmux replaces it with whatever process is active
     ;; in the pane - normally "codex", which says nothing about the project.
-    (tmux root "set-window-option" "-t" window "automatic-rename" "off")
-    (tmux root "set-window-option" "-t" window "allow-rename" "off")
-    (tmux root "rename-window" "-t" window project)))
+    (when-let [failed (some #(when-not (zero? (:exit %)) %) results)]
+      (throw (ex-info "Could not configure the persistent agent window"
+                      {:reason :window-configuration-failed
+                       :exit (:exit failed)
+                       :detail (bounded-text (:err failed) 400)})))
+    project))
 
 (def ^:dynamic *settle-timeout-ms* 30000)
 (def ^:dynamic *settle-iteration-ms* 250)
@@ -907,14 +1457,211 @@
 (defn settle-agent-session! [root]
   (= :ready (settle-agent-session-state! root)))
 
+(defn forget-control-client! [root client]
+  (let [key (str (fs/absolutize root))]
+    (swap! control-clients
+           (fn [clients]
+             (if (identical? client (get clients key))
+               (dissoc clients key)
+               clients)))))
+
+(defn shutdown-control-connection! [root]
+  (let [key (str (fs/absolutize root))
+        client (get @control-clients key)]
+    (when client
+      (stop-control-client! client :closed)
+      (forget-control-client! root client))))
+
+(defn close-all-control-connections! []
+  (doseq [[_ client] @control-clients]
+    (stop-control-client! client :closed))
+  (reset! control-clients {}))
+
+(def control-shutdown-hook
+  (Thread.
+   (fn []
+     (try
+       (close-all-control-connections!)
+       (catch Throwable _ nil)))))
+
+(.addShutdownHook (Runtime/getRuntime) control-shutdown-hook)
+
+(defn positive-pid [value]
+  (let [pid (try
+              (Long/parseLong (str/trim (str value)))
+              (catch Throwable _ nil))]
+    (when (and pid (> pid 1))
+      pid)))
+
+(defn process-table []
+  (try
+    (let [result (process/sh {:continue true} "ps" "-axo" "pid=,ppid=")]
+      (if (zero? (:exit result))
+        (keep
+         (fn [line]
+           (let [[pid parent] (mapv positive-pid
+                                    (take 2
+                                          (str/split
+                                           (str/trim line)
+                                           #"\s+")))]
+             (when (and pid parent)
+               [pid parent])))
+         (str/split-lines (:out result)))
+        []))
+    (catch Throwable _ [])))
+
+(defn descendant-pids [root-pids]
+  (let [roots (set (keep positive-pid root-pids))
+        table (vec (process-table))]
+    (loop [seen roots
+           changed? true]
+      (if-not changed?
+        seen
+        (let [expanded (into seen
+                             (keep (fn [[pid parent]]
+                                     (when (contains? seen parent) pid))
+                                   table))]
+          (recur expanded (not= (count expanded) (count seen))))))))
+
+(defn process-identity [pid]
+  (when-let [pid (positive-pid pid)]
+    (let [identity (stage-jobs/process-start-identity pid)]
+      (when-not (str/blank? (str identity))
+        {:pid pid
+         :start_identity (str identity)}))))
+
+(defn identity-live? [{:keys [pid start_identity]}]
+  (or (and (not (str/blank? (str start_identity)))
+           (stage-jobs/process-matches? pid start_identity))
+      (and (str/blank? (str start_identity))
+           (stage-jobs/process-live? pid))))
+
+(defn resource-identities [root root-pids]
+  (let [recorded
+        (try
+          (let [state (edn/read-string
+                       (slurp (str (agent-process-file root))))]
+            (when (and (= "forgelet.agent-process/v1" (:schema state))
+                       (integer? (:pid state)))
+              {:pid (:pid state)
+               :start_identity (str (:start_identity state))}))
+          (catch Throwable _ nil))
+        tree (descendant-pids
+              (cond-> (set (keep positive-pid root-pids))
+                recorded (conj (:pid recorded))))
+        live (keep process-identity tree)]
+    (cond-> (vec live)
+      (and recorded
+           (identity-live? recorded)
+           (not-any? #(= (:pid %) (:pid recorded)) live))
+      (conj recorded))))
+
+(defn control-resource-pids [client]
+  (let [server-result
+        (control-command! client ["display-message" "-p"
+                                  "-t" session-name "#{pid}"])
+        panes-result
+        (control-command! client ["list-panes" "-t" session-name
+                                  "-F" "#{pane_pid}"])]
+    (cond-> []
+      (zero? (:exit server-result))
+      (conj (positive-pid (:out server-result)))
+
+      (zero? (:exit panes-result))
+      (into (keep positive-pid (str/split-lines (:out panes-result)))))))
+
+(defn wait-for-identities-gone! [identities timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) (max 0 (long timeout-ms)))]
+    (loop []
+      (cond
+        (not-any? identity-live? identities) true
+        (>= (System/currentTimeMillis) deadline) false
+        :else
+        (do
+          (Thread/sleep 50)
+          (recur))))))
+
+(defn signal-identities! [identities signal]
+  (doseq [{:keys [pid] :as identity} identities
+          :when (identity-live? identity)]
+    (process/sh {:continue true} "kill" signal (str pid))))
+
+(defn ensure-resource-identities-gone! [identities]
+  (when-not (wait-for-identities-gone! identities 5000)
+    (signal-identities! identities "-TERM")
+    (when-not (wait-for-identities-gone! identities 1500)
+      (signal-identities! identities "-KILL")
+      (when-not (wait-for-identities-gone! identities 1000)
+        (throw (ex-info "Project tmux resources did not stop"
+                        {:reason :tmux-stop-failed
+                         :live-pids
+                         (vec (keep #(when (identity-live? %) (:pid %))
+                                    identities))})))))
+  true)
+
 (defn stop-agent! [root]
-  (if (session? root)
-    (do
-      (tmux root "kill-session" "-t" session-name)
-      (println "Stopped agent session" session-name))
-    (println "Agent session is not running"))
-  (clear-ready-marker! root)
-  (delete-socket-file! root))
+  (let [root (fs/absolutize root)
+        socket (agent-socket root)
+        client
+        (when (fs/exists? socket)
+          (or (let [existing
+                    (get @control-clients (str root))]
+                (when (control-client-connected? existing)
+                  existing))
+              (connect-control-connection! root true)))
+        running?
+        (and client
+             (zero? (:exit
+                     (control-command! client
+                                       ["has-session"
+                                        "-t" session-name]))))
+        resource-identities
+        (if running?
+          (resource-identities
+           root
+           (control-resource-pids client))
+          (resource-identities root []))]
+    (try
+      (cond
+        running?
+        (do
+          ;; This connection is already attached to the project-owned session,
+          ;; so shutting down its socket does not create another tmux client.
+          (reset! (:close-intent client) :stopping)
+          (control-command! client ["kill-server"])
+          (println "Stopped agent session" session-name))
+
+        (and client
+             (fs/exists? socket))
+        (do
+          ;; A stale control connection can still identify a server whose
+          ;; session disappeared. Close that project-owned server explicitly.
+          (reset! (:close-intent client) :stopping)
+          (control-command! client ["kill-server"]))
+
+        (and (not client)
+             (fs/exists? socket))
+        (do
+          ;; Shutdown-only fallback when no control client can attach. This is
+          ;; never used by supervision queries.
+          (start-tmux-session! root "kill-server")
+          (println "Stopped agent tmux server"))
+
+        :else
+        (println "Agent session is not running"))
+      (finally
+        (when client
+          (stop-control-client! client :closed)
+          (forget-control-client! root client))
+        (ensure-resource-identities-gone! resource-identities)
+        (when (fs/exists? socket)
+          (try
+            (fs/delete-if-exists socket)
+            (catch Throwable _
+              (sh/sh "unlink" (str socket)))))
+        (delete-socket-file! root)
+        (clear-ready-marker! root)
+        (fs/delete-if-exists (control-state-file root))))))
 
 (def process-schema "forgelet.agent-process/v1")
 (def exit-schema "forgelet.agent-exit/v1")
@@ -1232,73 +1979,89 @@
              :next-restart-at next-at}))))))
 
 (defn launch-new-agent-session! [root command previous-state]
-  (when-not (session? root)
-    (fs/create-dirs (fs/path root ".swarmforge"))
-    (when (and (fs/exists? (socket-file root))
-               (not (fs/regular-file? (socket-file root))))
-      (delete-socket-file! root))
-    (spit (str (socket-file root)) (str (agent-socket root) "\n"))
-    (let [env-loader (fs/path (fs/parent *file*)
-                              "load-project-runtime-env.sh")
-          launcher (fs/path (fs/parent *file*)
-                            "agent-session-launcher.sh")
-          _ (when-not (fs/regular-file? env-loader)
-              (throw (ex-info "Project runtime environment loader not found"
-                              {:reason :env-loader-missing})))
-          _ (when-not (fs/regular-file? launcher)
-              (throw (ex-info "Agent session launcher not found"
-                              {:reason :launcher-missing})))
-          validation (process/sh {:continue true} "bash" (str env-loader) "--check")
-          _ (when-not (zero? (:exit validation))
-              (let [detail (str/trim (str (:err validation) (:out validation)))
-                    detail (subs detail 0 (min 500 (count detail)))]
-                (throw (ex-info (if (str/blank? detail)
-                                  "Project runtime environment validation failed"
-                                  (str "Project runtime environment validation failed: "
-                                       detail))
-                              {:reason :invalid-runtime-environment
-                               :exit (:exit validation)}))))
-          generation (str (java.util.UUID/randomUUID))
-          now (System/currentTimeMillis)
-          base (if previous-state
-                 (assoc previous-state
-                        :supervisor_pid (current-process-id))
-                 (initial-recovery-state))
-          launching (assoc base
-                           :state :starting
-                           :managed true
-                           :generation generation
-                           :launched_at now
-                           :recovered (pos? (long (or (:attempts base) 0))))
-          _ (write-recovery-state! root launching)
-          _ (fs/delete-if-exists (agent-process-file root))
-          _ (fs/delete-if-exists (agent-exit-file root))
-          _ (clear-ready-marker! root)
-          terminal (normalized-terminal)
-          result (tmux root "new-session" "-d" "-s" session-name
-                       "-c" (str root)
-                       (str "export PATH=" (sq (str (fs/path root ".swarmforge" "bin")
-                                                    ":"
-                                                    (fs/path root "swarmforge" "scripts")
-                                                    ":"
-                                                    (or (System/getenv "PATH") "")))
-                            "; export TERM=" (sq terminal)
-                            "; export SWARMFORGE_TMUX_TERM=" (sq terminal)
-                            "; unset NO_COLOR"
-                            "; exec bash " (sq (str launcher)) " "
-                            (sq (str env-loader)) " "
-                            (sq command) " "
-                            (sq generation) " "
-                            (sq (str (fs/path root ".swarmforge")))))]
-      (when-not (zero? (:exit result))
-        (clear-supervision-state! root)
-        (throw (ex-info "Could not start the persistent agent session"
-                        {:reason :session-start-failed
-                         :exit (:exit result)})))))
-  (name-agent-window! root)
-  (when (supervision-stopped? root)
-    (stop-agent! root))
-  (recovery-state root))
+  (try
+    (when-not (session? root)
+      (fs/create-dirs (fs/path root ".swarmforge"))
+      (when (and (fs/exists? (socket-file root))
+                 (not (fs/regular-file? (socket-file root))))
+        (delete-socket-file! root))
+      (spit (str (socket-file root)) (str (agent-socket root) "\n"))
+      (let [env-loader (fs/path (fs/parent *file*)
+                                "load-project-runtime-env.sh")
+            launcher (fs/path (fs/parent *file*)
+                              "agent-session-launcher.sh")
+            _ (when-not (fs/regular-file? env-loader)
+                (throw (ex-info "Project runtime environment loader not found"
+                                {:reason :env-loader-missing})))
+            _ (when-not (fs/regular-file? launcher)
+                (throw (ex-info "Agent session launcher not found"
+                                {:reason :launcher-missing})))
+            validation (process/sh {:continue true}
+                                   "bash" (str env-loader) "--check")
+            _ (when-not (zero? (:exit validation))
+                (let [detail (str/trim
+                              (str (:err validation) (:out validation)))
+                      detail (subs detail 0 (min 500 (count detail)))]
+                  (throw (ex-info (if (str/blank? detail)
+                                    "Project runtime environment validation failed"
+                                    (str "Project runtime environment validation failed: "
+                                         detail))
+                                  {:reason :invalid-runtime-environment
+                                   :exit (:exit validation)}))))
+            generation (str (java.util.UUID/randomUUID))
+            now (System/currentTimeMillis)
+            base (if previous-state
+                   (assoc previous-state
+                          :supervisor_pid (current-process-id))
+                   (initial-recovery-state))
+            launching (assoc base
+                             :state :starting
+                             :managed true
+                             :generation generation
+                             :launched_at now
+                             :recovered (pos? (long (or (:attempts base) 0))))
+            _ (write-recovery-state! root launching)
+            _ (fs/delete-if-exists (agent-process-file root))
+            _ (fs/delete-if-exists (agent-exit-file root))
+            _ (clear-ready-marker! root)
+            terminal (normalized-terminal)
+            result
+            (start-tmux-session!
+             root "new-session" "-d" "-s" session-name
+             "-c" (str root)
+             (str "export PATH="
+                  (sq (str (fs/path root ".swarmforge" "bin")
+                           ":"
+                           (fs/path root "swarmforge" "scripts")
+                           ":"
+                           (or (System/getenv "PATH") "")))
+                  "; export TERM=" (sq terminal)
+                  "; export SWARMFORGE_TMUX_TERM=" (sq terminal)
+                  "; unset NO_COLOR"
+                  "; exec bash " (sq (str launcher)) " "
+                  (sq (str env-loader)) " "
+                  (sq command) " "
+                  (sq generation) " "
+                  (sq (str (fs/path root ".swarmforge")))))]
+        (when-not (zero? (:exit result))
+          (throw (ex-info "Could not start the persistent agent session"
+                          {:reason :session-start-failed
+                           :exit (:exit result)})))
+        (let [client (connect-control-connection! root true)]
+          (when-not client
+            (throw (ex-info "Could not attach the tmux control connection"
+                            {:reason :control-attach-failed
+                             :detail (control-degraded-error root)}))))))
+    (name-agent-window! root)
+    (when (supervision-stopped? root)
+      (stop-agent! root))
+    (recovery-state root)
+    (catch Throwable error
+      (try
+        (stop-agent! root)
+        (catch Throwable _ nil))
+      (clear-supervision-state! root)
+      (throw error))))
 
 (defn quick-session-state! [root]
   (let [text (or (visible-pane root) "")]
@@ -1345,34 +2108,43 @@
         {:outcome :exited :state state :exit exit}))))
 
 (defn start-agent-session! [root command]
-  (name-agent-window! root)
-  (let [existing? (session? root)]
-    (if-not existing?
-      (let [launched
-            (try
-              (launch-new-agent-session! root command nil)
-              (catch clojure.lang.ExceptionInfo error
-                (exit! 1 (ex-message error))))]
-        (if (= :stopped (:state launched))
-          :stopped
-          (let [settled (settle-new-session! root launched)
-                state (:state settled)]
-            (if (#{:ready :login-required :busy} (:outcome settled))
-              (:outcome settled)
-              (do
-                (clear-supervision-state! root)
-                (exit! 1 "Agent session did not become ready"
-                        (when-let [exit (:exit settled)]
-                          (pr-str exit))))))))
-      (let [state (assoc (initial-recovery-state) :managed false)
-            settled (settle-new-session! root state)]
-        (if (#{:ready :login-required :busy} (:outcome settled))
-          (:outcome settled)
-          (do
-            (clear-supervision-state! root)
-            (exit! 1 "Agent session did not become ready"
-                    (when-let [exit (:exit settled)]
-                      (pr-str exit)))))))))
+  (try
+    (let [client (when (fs/exists? (agent-socket root))
+                   (connect-control-connection! root))
+          existing? (session? root)]
+      (if-not existing?
+        (let [launched
+              (try
+                (launch-new-agent-session! root command nil)
+                (catch clojure.lang.ExceptionInfo error
+                  (exit! 1 (ex-message error))))]
+          (if (= :stopped (:state launched))
+            :stopped
+            (let [settled (settle-new-session! root launched)
+                  state (:state settled)]
+              (if (#{:ready :login-required :busy} (:outcome settled))
+                (:outcome settled)
+                (do
+                  (clear-supervision-state! root)
+                  (exit! 1 "Agent session did not become ready"
+                          (when-let [exit (:exit settled)]
+                            (pr-str exit))))))))
+        (let [_ (name-agent-window! root)
+              state (assoc (initial-recovery-state) :managed false)
+              settled (settle-new-session! root state)]
+          (if (#{:ready :login-required :busy} (:outcome settled))
+            (:outcome settled)
+            (do
+              (clear-supervision-state! root)
+              (exit! 1 "Agent session did not become ready"
+                      (when-let [exit (:exit settled)]
+                        (pr-str exit))))))))
+    (catch Throwable error
+      (try
+        (stop-agent! root)
+        (catch Throwable _ nil))
+      (clear-supervision-state! root)
+      (throw error))))
 
 (defn supervised? [root]
   (let [state (recovery-state root)]
@@ -1436,10 +2208,6 @@
 
 (defn supervise-agent! [root command]
   (let [state (recovery-state root)]
-    (when (session? root)
-      ;; A new runner invocation may adopt a persistent session whose window
-      ;; options were changed while it was attached.
-      (name-agent-window! root))
     (cond
       (supervision-stopped? root)
       (let [stopped (assoc state

@@ -344,6 +344,17 @@ attached tmux window is named for the project, with automatic renaming disabled,
 so its status line reads
 `swarmforg0:<project>` rather than `swarmforg0:codex`.
 
+Each runner owns one persistent tmux control-mode client attached to its
+project's `agent-tmux.sock` and `swarmforge-agent` session. Supervision checks,
+pane captures, pane identity, request delivery, continuation nudges and stop
+all use that connection; idle polling does not launch a new tmux client. Commands
+are serialized and their `%begin`/`%end` (or `%error`) blocks are separated from
+asynchronous control notifications. The controller records its live or degraded
+state in `.swarmforge/agent-controller.edn`. Connection loss is explicit and
+reconnects with bounded backoff; it never falls back to periodic one-shot tmux
+queries. Window naming and rename settings are applied once when a runner starts
+or adopts the session.
+
 The tmux pane runs a persistent foreground launcher process around each agent
 child. The child inherits the pane's stdin, stdout and stderr instead of being
 backgrounded or reopening `/dev/tty`, so current terminal UIs see the concrete
@@ -356,11 +367,15 @@ loop. Recovery has a finite restart budget; exhaustion stops the relay,
 dashboard and agent, removes the project's open marker and leaves the bounded
 cause in `.swarmforge/agent-recovery.edn`.
 
-Closing the project records the stop intent before stopping supervision,
-waits for the runner to end, and only then stops the `swarmforge-agent`
-session. It therefore cannot lose a race with a pending recovery restart.
-`agent-runner.bb --stop-agent` stops only the agent, holding it stopped while
-the phone relay remains running.
+Closing the project records the stop intent before stopping supervision, waits
+for the runner and its control connection to end, and closes the project-owned
+tmux server that holds `swarmforge-agent`. It waits for the server, pane
+identity, agent child and control client to disappear, then removes the project
+socket pointer and controller state. The cleanup is idempotent, is also used
+after a failed start, and only targets that project's socket, so another
+project's tmux resources remain untouched. `agent-runner.bb --stop-agent`
+applies the same agent/server cleanup while holding the agent stopped and
+leaving the phone relay running.
 
 MCP-only stage execution is the default for fresh single-agent projects. The
 forge's `swarmforge/mcp-only-projects.conf` is the persistent marker:
