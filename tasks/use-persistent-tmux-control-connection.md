@@ -86,3 +86,31 @@ The shared-layer tests and harmless real-tmux exercise pass, the idle
 launch-rate measurement shows no steady-state tmux client spawns, project
 lifecycle tests prove complete per-project cleanup, and the existing runner
 behaviors are preserved without changing active forges during development.
+
+Verification evidence:
+
+- The official detached `code` stage
+  `stage-job-code-1798062760268-dd0538e4` passed `bb test`: 622 Babashka tests
+  with 5,971 assertions, 21 Playwright tests, and the bounded-projection E2E.
+- The official `clean` stage passed `bb crap`: 42 helper namespaces
+  instrumented, 24 tests with 132 assertions, and `target/coverage/lcov.info`
+  recorded.
+- The official `docs` stage passed `scripts/check-documentation.sh` with
+  3 documents, 5 sections and 0 executable examples.
+- The deterministic control-mode peer covered command quoting and framing,
+  serialized concurrent commands, asynchronous notifications, `%error`
+  results, connection loss, reconnect, missing-session degradation, replacement
+  attachment and clean child shutdown.
+- The real-tmux fake-agent exercise recorded one persistent control client,
+  proved that its process-launch count remained unchanged through idle polling,
+  request delivery, response completion and continuation, and proved that
+  stop removed the session, server, socket, control connection and agent child.
+- Lifecycle tests covered adoption, `--stop-agent`, normal close, failed start,
+  two restart/close cycles and isolation from a second project's live tmux
+  resources.
+- Source delivery is commit `8d869a1` on pushed `forgelet`. The active forge was
+  not composed, stopped or restarted during development.
+
+## Operator acceptance
+
+None.
